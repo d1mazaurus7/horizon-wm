@@ -258,6 +258,30 @@ impl Default for UiConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallpaperParallaxConfig {
+    pub enabled: bool,
+    pub scale: f64,
+    pub strength: f64,
+}
+
+impl Default for WallpaperParallaxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            scale: 1.08,
+            strength: 0.08,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffectsConfig {
+    pub wallpaper_parallax: WallpaperParallaxConfig,
+}
+
 /// Top-level Horizon-WM configuration (`~/.config/horizon/config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -268,6 +292,7 @@ pub struct HorizonConfig {
     pub border: BorderConfig,
     pub inertia: InertiaConfig,
     pub animations: AnimationConfig,
+    pub effects: EffectsConfig,
     pub keyboard: KeyboardConfig,
     pub keybinds: KeybindsConfig,
     #[serde(default = "default_binds")]
@@ -289,6 +314,7 @@ impl Default for HorizonConfig {
             border: BorderConfig::default(),
             inertia: InertiaConfig::default(),
             animations: AnimationConfig::default(),
+            effects: EffectsConfig::default(),
             keyboard: KeyboardConfig::default(),
             keybinds: KeybindsConfig::default(),
             binds: default_binds(),
@@ -893,5 +919,19 @@ mod tests {
             .compiled_binds
             .iter()
             .any(|b| b.action == BindAction::FocusRight));
+    }
+
+    #[test]
+    fn parse_effects_wallpaper_parallax_config() {
+        let toml_str = r#"
+            [effects.wallpaper_parallax]
+            enabled = true
+            scale = 1.12
+            strength = 0.15
+        "#;
+        let cfg: HorizonConfig = toml::from_str(toml_str).unwrap();
+        assert!(cfg.effects.wallpaper_parallax.enabled);
+        assert!((cfg.effects.wallpaper_parallax.scale - 1.12).abs() < 1e-6);
+        assert!((cfg.effects.wallpaper_parallax.strength - 0.15).abs() < 1e-6);
     }
 }

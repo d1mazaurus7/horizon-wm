@@ -375,6 +375,27 @@ fn push_layer_surfaces(
     scene: &mut Vec<HorizonRenderElement<GlesRenderer>>,
     target_layer: Layer,
 ) {
+    let parallax = &state.config.effects.wallpaper_parallax;
+    let bg_scale = if target_layer == Layer::Background && parallax.enabled {
+        parallax.scale.clamp(1.0, 2.0)
+    } else {
+        1.0
+    };
+    let (bg_pre_x, bg_pre_y) = if bg_scale > 1.0 {
+        let out_w = state.output_size.0.max(1) as f64;
+        let out_h = state.output_size.1.max(1) as f64;
+        let margin_x = out_w * (bg_scale - 1.0);
+        let margin_y = out_h * (bg_scale - 1.0);
+        let target_x = (-margin_x / 2.0 + state.wallpaper_parallax.0).clamp(-margin_x, 0.0);
+        let target_y = (-margin_y / 2.0 + state.wallpaper_parallax.1).clamp(-margin_y, 0.0);
+        (
+            (target_x / bg_scale).round() as i32,
+            (target_y / bg_scale).round() as i32,
+        )
+    } else {
+        (0, 0)
+    };
+
     for output in state.space.outputs() {
         let map = layer_map_for_output(output);
         for layer in map.layers_on(target_layer).rev() {
@@ -383,7 +404,7 @@ fn push_layer_surfaces(
                 render_elements_from_surface_tree(
                     renderer,
                     layer.wl_surface(),
-                    (loc.x, loc.y),
+                    (loc.x + bg_pre_x, loc.y + bg_pre_y),
                     1.0,
                     1.0,
                     Kind::Unspecified,
@@ -391,7 +412,7 @@ fn push_layer_surfaces(
             scene.extend(
                 layer_elems
                     .into_iter()
-                    .map(|e| RescaleRenderElement::from_element(e, (0, 0).into(), 1.0))
+                    .map(|e| RescaleRenderElement::from_element(e, (0, 0).into(), bg_scale))
                     .map(HorizonRenderElement::Wayland),
             );
         }

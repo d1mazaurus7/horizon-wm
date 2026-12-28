@@ -160,6 +160,8 @@ pub struct HorizonState {
     pub config_watcher: ConfigWatcher,
     pub active_window_idx: Option<usize>,
     pub camera_offset: (f64, f64),
+    pub prev_camera_offset: (f64, f64),
+    pub wallpaper_parallax: (f64, f64),
     pub camera_velocity: (f64, f64),
     pub camera_target: Option<(f64, f64)>,
     pub pan_samples: VecDeque<(Instant, f64, f64)>,
@@ -264,6 +266,8 @@ impl HorizonState {
             config_watcher,
             active_window_idx: None,
             camera_offset: (0.0, 0.0),
+            prev_camera_offset: (0.0, 0.0),
+            wallpaper_parallax: (0.0, 0.0),
             camera_velocity: (0.0, 0.0),
             camera_target: None,
             pan_samples: VecDeque::new(),
@@ -742,43 +746,60 @@ impl HorizonState {
             }
         }
 
-        if self.is_panning {
-            return;
-        }
-
-        if let Some(target) = self.camera_target {
-            let dx = target.0 - self.camera_offset.0;
-            let dy = target.1 - self.camera_offset.1;
-            if dx.abs() < 0.5 && dy.abs() < 0.5 {
-                self.camera_offset = target;
-                self.camera_target = None;
+        if !self.is_panning {
+            if let Some(target) = self.camera_target {
+                let dx = target.0 - self.camera_offset.0;
+                let dy = target.1 - self.camera_offset.1;
+                if dx.abs() < 0.5 && dy.abs() < 0.5 {
+                    self.camera_offset = target;
+                    self.camera_target = None;
+                } else {
+                    let t = 1.0 - (-12.0 * dt).exp();
+                    self.camera_offset.0 += dx * t;
+                    self.camera_offset.1 += dy * t;
+                }
+            } else if !self.config.inertia.enabled {
+                self.camera_velocity = (0.0, 0.0);
+            } else if self.camera_velocity.0.abs() > 2.0 || self.camera_velocity.1.abs() > 2.0 {
+                self.camera_offset.0 += self.camera_velocity.0 * dt;
+                self.camera_offset.1 += self.camera_velocity.1 * dt;
+                let friction = self.config.inertia.friction.max(0.1);
+                let decay = (-friction * dt).exp();
+                self.camera_velocity.0 *= decay;
+                self.camera_velocity.1 *= decay;
             } else {
-                let t = 1.0 - (-12.0 * dt).exp();
-                self.camera_offset.0 += dx * t;
-                self.camera_offset.1 += dy * t;
+                self.camera_velocity = (0.0, 0.0);
+                if (self.zoom - 1.0).abs() < 1e-6 {
+                    self.camera_offset.0 = self.camera_offset.0.round();
+                    self.camera_offset.1 = self.camera_offset.1.round();
+                }
             }
+        }
+
+        self.update_wallpaper_parallax();
+    }
+
+    fn update_wallpaper_parallax(&mut self) {
+        let dx = (self.camera_offset.0 - self.prev_camera_offset.0) * self.zoom;
+        let dy = (self.camera_offset.1 - self.prev_camera_offset.1) * self.zoom;
+        self.prev_camera_offset = self.camera_offset;
+
+        let cfg = &self.config.effects.wallpaper_parallax;
+        let scale = cfg.scale.clamp(1.0, 2.0);
+        if !cfg.enabled || scale <= 1.0 {
+            self.wallpaper_parallax = (0.0, 0.0);
             return;
         }
 
-        if !self.config.inertia.enabled {
-            self.camera_velocity = (0.0, 0.0);
-            return;
-        }
+        let out_w = self.output_size.0.max(1) as f64;
+        let out_h = self.output_size.1.max(1) as f64;
+        let max_x = ((out_w * (scale - 1.0)) / 2.0 - 1.0).max(0.0);
+        let max_y = ((out_h * (scale - 1.0)) / 2.0 - 1.0).max(0.0);
 
-        if self.camera_velocity.0.abs() > 2.0 || self.camera_velocity.1.abs() > 2.0 {
-            self.camera_offset.0 += self.camera_velocity.0 * dt;
-            self.camera_offset.1 += self.camera_velocity.1 * dt;
-            let friction = self.config.inertia.friction.max(0.1);
-            let decay = (-friction * dt).exp();
-            self.camera_velocity.0 *= decay;
-            self.camera_velocity.1 *= decay;
-        } else {
-            self.camera_velocity = (0.0, 0.0);
-            if (self.zoom - 1.0).abs() < 1e-6 {
-                self.camera_offset.0 = self.camera_offset.0.round();
-                self.camera_offset.1 = self.camera_offset.1.round();
-            }
-        }
+        self.wallpaper_parallax.0 =
+            (self.wallpaper_parallax.0 - dx * cfg.strength).clamp(-max_x, max_x);
+        self.wallpaper_parallax.1 =
+            (self.wallpaper_parallax.1 - dy * cfg.strength).clamp(-max_y, max_y);
     }
 
     /// Returns top inset in logical pixels for Tiling mode (accounting for the UI top bar if enabled).
