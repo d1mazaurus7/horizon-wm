@@ -154,18 +154,18 @@ impl M3Theme {
         let contents = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(err) => {
-                debug!(path = %path.display(), error = %err, "horizon-glass: colors.json not loaded, using dark M3 default");
+                debug!(path = %path.display(), error = %err, "horizon-ui: colors.json not loaded, using dark M3 default");
                 return None;
             }
         };
 
         match Self::from_json_str(&contents) {
             Ok(theme) => {
-                info!(path = %path.display(), "horizon-glass: loaded Material 3 theme");
+                info!(path = %path.display(), "horizon-ui: loaded Material 3 theme");
                 Some(theme)
             }
             Err(err) => {
-                warn!(path = %path.display(), error = %err, "horizon-glass: failed to parse colors.json, using dark M3 default");
+                warn!(path = %path.display(), error = %err, "horizon-ui: failed to parse colors.json, using dark M3 default");
                 None
             }
         }

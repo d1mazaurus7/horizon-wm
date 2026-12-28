@@ -22,7 +22,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     layout::{PanelLayout, Rect},
-    node::GlassPanel,
+    node::UiPanel,
     theme::M3Theme,
 };
 
@@ -38,10 +38,10 @@ void main() {
 const M3_PANEL_FRAG: &str = include_str!("../shaders/m3_panel.frag");
 
 /// Rendered output for a single Material 3 panel, ready to be turned into Smithay render elements.
-pub struct RenderedGlassPanel {
+pub struct RenderedUiPanel {
     pub element_id: Id,
-    pub glass_texture: GlesTexture,
-    pub glass_loc: (f64, f64),
+    pub ui_texture: GlesTexture,
+    pub ui_loc: (f64, f64),
     pub damage_snapshot: DamageSnapshot<i32, Buffer>,
     pub text_buffer: Option<MemoryRenderBuffer>,
     pub text_loc: (f64, f64),
@@ -119,8 +119,7 @@ impl ShaderHotReloader {
     }
 }
 
-/// Material Design 3 SDF panel renderer for `GlesRenderer`.
-pub struct GlassRenderer {
+pub struct UiRenderer {
     gl_res: Option<GlResources>,
     gl_init_failed: bool,
     shader_reloader: ShaderHotReloader,
@@ -130,17 +129,17 @@ pub struct GlassRenderer {
     font: Option<Font>,
 }
 
-impl Default for GlassRenderer {
+impl Default for UiRenderer {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl GlassRenderer {
+impl UiRenderer {
     pub fn new() -> Self {
         let font = load_system_font();
         if font.is_none() {
-            warn!("horizon-glass: no system TTF font found; panel text will be omitted");
+            warn!("horizon-ui: no system TTF font found; panel text will be omitted");
         }
         Self {
             gl_res: None,
@@ -166,15 +165,15 @@ impl GlassRenderer {
         (width.ceil(), (font_size * 1.25).ceil())
     }
 
-    /// Renders each visible [`GlassPanel`] into its offscreen `GlesTexture` with `m3_panel.frag`,
+    /// Renders each visible [`UiPanel`] into its offscreen `GlesTexture` with `m3_panel.frag`,
     /// plus rasterized cards, icons, and text.
     pub fn render_panels(
         &mut self,
         renderer: &mut GlesRenderer,
         screen_size: (i32, i32),
         theme: &M3Theme,
-        panels: &[(&GlassPanel, &PanelLayout)],
-    ) -> Vec<RenderedGlassPanel> {
+        panels: &[(&UiPanel, &PanelLayout)],
+    ) -> Vec<RenderedUiPanel> {
         if panels.is_empty() || self.gl_init_failed {
             return Vec::new();
         }
@@ -183,7 +182,7 @@ impl GlassRenderer {
             match init_gl_resources(renderer) {
                 Ok(res) => self.gl_res = Some(res),
                 Err(err) => {
-                    error!(error = ?err, "horizon-glass: failed to initialize GLES shaders");
+                    error!(error = ?err, "horizon-ui: failed to initialize GLES shaders");
                     self.gl_init_failed = true;
                     return Vec::new();
                 }
@@ -191,8 +190,8 @@ impl GlassRenderer {
         } else if let Some(src) = self.shader_reloader.poll_changed() {
             if let Some(ref mut gl_res) = self.gl_res {
                 match reload_gl_program(renderer, gl_res, &src) {
-                    Ok(()) => info!("horizon-glass: hot-reloaded m3_panel.frag"),
-                    Err(err) => error!(error = ?err, "horizon-glass: shader hot-reload failed, keeping previous"),
+                    Ok(()) => info!("horizon-ui: hot-reloaded m3_panel.frag"),
+                    Err(err) => error!(error = ?err, "horizon-ui: shader hot-reload failed, keeping previous"),
                 }
             }
         }
@@ -234,7 +233,7 @@ impl GlassRenderer {
                             (id, tex, snap)
                         }
                         Err(err) => {
-                            error!(error = ?err, panel = %panel.id, "horizon-glass: failed to allocate panel texture");
+                            error!(error = ?err, panel = %panel.id, "horizon-ui: failed to allocate panel texture");
                             continue;
                         }
                     }
@@ -329,17 +328,17 @@ impl GlassRenderer {
         });
 
         if let Err(err) = gl_result {
-            error!(error = ?err, "horizon-glass: GLES pass failed");
+            error!(error = ?err, "horizon-ui: GLES pass failed");
             return Vec::new();
         }
 
         let mut results = Vec::with_capacity(panel_outputs.len());
         for (panel, layout, elem_id, out_tex, damage_snapshot, render_rect) in panel_outputs {
             let text_buffer = self.render_panel_text(&panel.id, layout);
-            results.push(RenderedGlassPanel {
+            results.push(RenderedUiPanel {
                 element_id: elem_id,
-                glass_texture: out_tex,
-                glass_loc: (render_rect.x as f64, render_rect.y as f64),
+                ui_texture: out_tex,
+                ui_loc: (render_rect.x as f64, render_rect.y as f64),
                 damage_snapshot,
                 text_buffer,
                 text_loc: (layout.panel_rect.x as f64, layout.panel_rect.y as f64),
@@ -475,7 +474,7 @@ impl GlassRenderer {
     }
 }
 
-fn shadow_padding(p: &GlassPanel) -> f32 {
+fn shadow_padding(p: &UiPanel) -> f32 {
     if p.shadow_opacity <= 0.001 || p.shadow_radius <= 0.001 {
         2.0
     } else {
@@ -638,7 +637,7 @@ unsafe fn compile_shader(
         buf.truncate(len.max(0) as usize);
         error!(
             log = %String::from_utf8_lossy(&buf),
-            "horizon-glass: shader compile error"
+            "horizon-ui: shader compile error"
         );
         gl.DeleteShader(shader);
         return Err(GlesError::ShaderCompileError);
@@ -673,7 +672,7 @@ unsafe fn link_program(
         buf.truncate(len.max(0) as usize);
         error!(
             log = %String::from_utf8_lossy(&buf),
-            "horizon-glass: program link error"
+            "horizon-ui: program link error"
         );
         gl.DeleteProgram(program);
         return Err(GlesError::ShaderCompileError);

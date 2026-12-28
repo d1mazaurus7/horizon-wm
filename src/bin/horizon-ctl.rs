@@ -24,6 +24,8 @@ fn main() -> ExitCode {
              Commands:\n  \
                launcher [toggle|open|close]\n  \
                mode [tiling|canvas|toggle]\n  \
+               change-mode-tiling | change-mode-canvas | change-mode-toggle\n  \
+               reload-config\n  \
                spawn <cmd>\n  \
                ping"
         );

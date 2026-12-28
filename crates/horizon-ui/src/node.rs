@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Screen edge/corner anchor for a [`GlassPanel`].
+/// Screen edge/corner anchor for a [`UiPanel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Anchor {
     Top,
@@ -16,7 +16,7 @@ pub enum Anchor {
 
 /// Top-level Material 3 surface panel positioned in screen-space.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GlassPanel {
+pub struct UiPanel {
     pub id: String,
     pub anchor: Anchor,
     pub margin: f32,
@@ -32,11 +32,11 @@ pub struct GlassPanel {
     pub shadow_opacity: f32,
     pub shadow_radius: f32,
     pub shadow_offset: [f32; 2],
-    pub child: Option<GlassNode>,
+    pub child: Option<UiNode>,
     pub visible: bool,
 }
 
-impl GlassPanel {
+impl UiPanel {
     /// Creates a new visible panel with the given identifier and default Material 3 settings.
     pub fn new(id: impl Into<String>) -> Self {
         Self {
@@ -104,7 +104,7 @@ impl GlassPanel {
         self
     }
 
-    pub fn child(mut self, child: GlassNode) -> Self {
+    pub fn child(mut self, child: UiNode) -> Self {
         self.child = Some(child);
         self
     }
@@ -115,20 +115,20 @@ impl GlassPanel {
     }
 }
 
-/// Declarative UI node inside a [`GlassPanel`].
+/// Declarative UI node inside a [`UiPanel`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum GlassNode {
+pub enum UiNode {
     Row {
         padding_x: f32,
         padding_y: f32,
         gap: f32,
-        children: Vec<GlassNode>,
+        children: Vec<UiNode>,
     },
     Column {
         padding_x: f32,
         padding_y: f32,
         gap: f32,
-        children: Vec<GlassNode>,
+        children: Vec<UiNode>,
     },
     Text {
         content: String,
@@ -151,12 +151,12 @@ pub enum GlassNode {
         bg_color: [u8; 4],
         border_color: [u8; 4],
         interactive_id: Option<String>,
-        children: Vec<GlassNode>,
+        children: Vec<UiNode>,
     },
     Spacer,
 }
 
-impl GlassNode {
+impl UiNode {
     /// Horizontal container node.
     pub fn row() -> Self {
         Self::Row {
@@ -279,7 +279,7 @@ impl GlassNode {
         self
     }
 
-    pub fn child(mut self, child: GlassNode) -> Self {
+    pub fn child(mut self, child: UiNode) -> Self {
         match &mut self {
             Self::Row { children, .. }
             | Self::Column { children, .. }

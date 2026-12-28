@@ -11,6 +11,7 @@ use smithay::{
                 utils::RescaleRenderElement,
                 Kind,
             },
+            damage::OutputDamageTracker,
             gles::{GlesRenderer, GlesTexture},
             utils::draw_render_elements,
             Bind, Color32F, ExportMem, Frame, ImportAll, ImportMem, Offscreen, Renderer,
@@ -29,7 +30,6 @@ use smithay::{
 use tracing::error;
 
 use crate::{
-    config::parse_hex_color,
     layout::{self, BorderCacheKey},
     state::HorizonState,
 
@@ -44,7 +44,7 @@ const CURSOR_HEIGHT: usize = 20;
 render_elements! {
     pub HorizonRenderElement<R> where R: ImportAll + ImportMem;
     Cursor = MemoryRenderBufferRenderElement<R>,
-    Glass = TextureRenderElement<<R as RendererSuper>::TextureId>,
+    Ui = TextureRenderElement<<R as RendererSuper>::TextureId>,
     Border = RescaleRenderElement<MemoryRenderBufferRenderElement<R>>,
     Wayland = RescaleRenderElement<WaylandSurfaceRenderElement<R>>,
     WaylandSharp = WaylandSurfaceRenderElement<R>,
@@ -98,7 +98,7 @@ pub fn create_cursor_buffer() -> MemoryRenderBuffer {
     )
 }
 
-/// Collects render elements (cursor, glass panels, notifications, layer surfaces, windows, borders) in front-to-back order.
+/// Collects render elements (cursor, UI panels, notifications, layer surfaces, windows, borders) in front-to-back order.
 pub fn collect_render_elements(
     renderer: &mut GlesRenderer,
     state: &mut HorizonState,
@@ -139,8 +139,11 @@ pub fn collect_render_elements(
 
     let border_width = state.config.border.width.max(0);
     let corner_radius = state.config.corner_radius.max(0);
-    let active_color = parse_hex_color(&state.config.border.active_color, [122, 162, 247, 255]);
-    let inactive_color = parse_hex_color(&state.config.border.inactive_color, [65, 72, 104, 255]);
+    let theme = state.ui_runtime.theme();
+    let (active_color, inactive_color) = state
+        .config
+        .border
+        .resolve_colors(theme.primary, theme.outline_variant);
     let active_idx = state.active_window_idx;
     let camera_offset = state.camera_offset;
     let zoom = state.zoom;
@@ -159,11 +162,10 @@ pub fn collect_render_elements(
             (0.0, 0.0)
         } else {
             (
-                win.canvas_pos.0 - camera_offset.0,
-                win.canvas_pos.1 - camera_offset.1,
+                win.current_rect.loc.x - camera_offset.0,
+                win.current_rect.loc.y - camera_offset.1,
             )
-
-};
+        };
         let cam_scale = if win.is_fullscreen { 1.0 } else { zoom
 };
 
@@ -187,15 +189,13 @@ pub fn collect_render_elements(
         let win_w = if geo.size.w > 0 {
             geo.size.w
         } else {
-            win.canvas_size.0.max(1)
-
-};
+            win.current_rect.size.w.round().max(1.0) as i32
+        };
         let win_h = if geo.size.h > 0 {
             geo.size.h
         } else {
-            win.canvas_size.1.max(1)
-
-};
+            win.current_rect.size.h.round().max(1.0) as i32
+        };
         let center_x = base_x + win_w as f64 / 2.0;
         let center_y = base_y + win_h as f64 / 2.0;
         let eff_x = (base_x + center_x * (1.0 - anim_scale) / anim_scale).round() as i32;
@@ -302,12 +302,12 @@ pub fn collect_render_elements(
     push_layer_surfaces(renderer, state, &mut scene_elements, Layer::Bottom);
     push_layer_surfaces(renderer, state, &mut scene_elements, Layer::Background);
 
-    let mut glass_elements = Vec::new();
-    if state.glass_runtime.has_visible_panels()
+    let mut ui_elements = Vec::new();
+    if state.ui_runtime.has_visible_panels()
         && state.output_size.0 > 0
         && state.output_size.1 > 0
     {
-        let rendered_panels = state.glass_runtime.render(renderer, state.output_size);
+        let rendered_panels = state.ui_runtime.render(renderer, state.output_size);
         let ctx_id = renderer.context_id();
         for gp in rendered_panels {
             if let Some(ref text_buf) = gp.text_buffer {
@@ -320,14 +320,14 @@ pub fn collect_render_elements(
                     None,
                     Kind::Unspecified,
                 ) {
-                    glass_elements.push(HorizonRenderElement::Cursor(text_elem));
+                    ui_elements.push(HorizonRenderElement::Cursor(text_elem));
                 }
             }
-            let glass_elem = TextureRenderElement::from_texture_with_damage(
+            let ui_elem = TextureRenderElement::from_texture_with_damage(
                 gp.element_id,
                 ctx_id.clone(),
-                gp.glass_loc,
-                gp.glass_texture,
+                gp.ui_loc,
+                gp.ui_texture,
                 1,
                 Transform::Normal,
                 None,
@@ -337,12 +337,12 @@ pub fn collect_render_elements(
                 gp.damage_snapshot,
                 Kind::Unspecified,
             );
-            glass_elements.push(HorizonRenderElement::Glass(glass_elem));
+            ui_elements.push(HorizonRenderElement::Ui(ui_elem));
         }
     }
 
     if let Some(region) = state.screenshot.pending_capture.take() {
-        capture_screenshot_region(renderer, state, &scene_elements, &glass_elements, region);
+        capture_screenshot_region(renderer, state, &scene_elements, &ui_elements, region);
     }
 
     let mut overlay_elements = Vec::new();
@@ -359,12 +359,12 @@ pub fn collect_render_elements(
     let mut elements = Vec::with_capacity(
         cursor_elements.len()
             + overlay_elements.len()
-            + glass_elements.len()
+            + ui_elements.len()
             + scene_elements.len(),
     );
     elements.extend(cursor_elements);
     elements.extend(overlay_elements);
-    elements.extend(glass_elements);
+    elements.extend(ui_elements);
     elements.extend(scene_elements);
     elements
 }
@@ -402,7 +402,7 @@ fn capture_screenshot_region(
     renderer: &mut GlesRenderer,
     state: &HorizonState,
     scene_elements: &[HorizonRenderElement<GlesRenderer>],
-    glass_elements: &[HorizonRenderElement<GlesRenderer>],
+    ui_elements: &[HorizonRenderElement<GlesRenderer>],
     region: Rectangle<i32, smithay::utils::Logical>,
 ) {
     if state.output_size.0 <= 0 || state.output_size.1 <= 0 {
@@ -444,7 +444,7 @@ fn capture_screenshot_region(
         );
         frame.clear(clear_color, &[full_damage])?;
         draw_render_elements(&mut frame, 1.0, scene_elements, &[full_damage])?;
-        draw_render_elements(&mut frame, 1.0, glass_elements, &[full_damage])?;
+        draw_render_elements(&mut frame, 1.0, ui_elements, &[full_damage])?;
         frame.finish()
     })();
 
@@ -557,59 +557,50 @@ pub fn send_frame_callbacks(state: &HorizonState) {
 }
 
 /// Renders a single frame to the winit backend and sends frame callbacks to clients.
-pub fn render_frame(backend: &mut WinitGraphicsBackend<GlesRenderer>, state: &mut HorizonState) {
-    let size = backend.window_size();
-    let damage = Rectangle::from_size(size);
+pub fn render_frame(
+    backend: &mut WinitGraphicsBackend<GlesRenderer>,
+    damage_tracker: &mut OutputDamageTracker,
+    state: &mut HorizonState,
+) -> bool {
+    let age = backend.buffer_age().unwrap_or(0);
+    let clear_color = Color32F::new(
+        BACKGROUND_COLOR[0],
+        BACKGROUND_COLOR[1],
+        BACKGROUND_COLOR[2],
+        BACKGROUND_COLOR[3],
+    );
 
-    {
+    let render_damage = {
         let (renderer, mut framebuffer) = match backend.bind() {
             Ok(res) => res,
             Err(err) => {
                 error!(error = %err, "Failed to bind winit framebuffer");
-                return;
+                return false;
             }
-
-};
+        };
 
         let elements = collect_render_elements(renderer, state);
 
-        let mut frame = match renderer.render(&mut framebuffer, size, Transform::Flipped180) {
-            Ok(frame) => frame,
+        match damage_tracker.render_output(renderer, &mut framebuffer, age, &elements, clear_color) {
+            Ok(res) => res.damage.filter(|d| !d.is_empty()).cloned(),
             Err(err) => {
-                error!(error = %err, "Failed to start render frame");
-                return;
+                error!(error = %err, "Failed to render frame");
+                None
             }
-
-};
-
-        let clear_color = Color32F::new(
-            BACKGROUND_COLOR[0],
-            BACKGROUND_COLOR[1],
-            BACKGROUND_COLOR[2],
-            BACKGROUND_COLOR[3],
-        );
-
-        if let Err(err) = frame.clear(clear_color, &[damage]) {
-            error!(error = %err, "Failed to clear framebuffer");
-            return;
         }
-
-        if let Err(err) = draw_render_elements(&mut frame, 1.0, &elements, &[damage]) {
-            error!(error = %err, "Failed to draw render elements");
-            return;
-        }
-
-        if let Err(err) = frame.finish() {
-            error!(error = %err, "Failed to finish render frame");
-            return;
-        }
-    }
+    };
 
     send_frame_callbacks(state);
 
-    if let Err(err) = backend.submit(Some(&[damage])) {
-        error!(error = %err, "Failed to submit frame to winit backend");
+    if let Some(damage) = render_damage {
+        if let Err(err) = backend.submit(Some(&damage)) {
+            error!(error = %err, "Failed to submit frame to winit backend");
+            return false;
+        }
+        return true;
     }
+
+    false
 }
 
 fn send_frames_surface_tree(

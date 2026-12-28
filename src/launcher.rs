@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use horizon_glass::{Anchor, GlassNode, GlassPanel, M3Theme};
+use horizon_ui::{Anchor, UiNode, UiPanel, M3Theme};
 
 const MAX_VISIBLE_ITEMS: usize = 6;
 const ICON_RENDER_PX: u32 = 38;
@@ -79,7 +79,7 @@ pub struct AppEntry {
     pub color_index: usize,
 }
 
-/// Interactive glass application launcher state.
+/// Interactive UI application launcher state.
 pub struct LauncherState {
     pub is_open: bool,
     pub is_closing: bool,
@@ -371,8 +371,8 @@ impl LauncherState {
         }
     }
 
-    fn make_app_icon(&self, app: &AppEntry, fallback_color: [u8; 4]) -> GlassNode {
-        let mut node = GlassNode::icon(38.0, app.badge_char, fallback_color);
+    fn make_app_icon(&self, app: &AppEntry, fallback_color: [u8; 4]) -> UiNode {
+        let mut node = UiNode::icon(38.0, app.badge_char, fallback_color);
         if let Some(ref icon_name) = app.icon_name {
             if let Some(Some((pixels, w, h))) = self.icon_cache.get(icon_name) {
                 node = node.rgba_pixels(pixels.clone(), *w, *h);
@@ -382,7 +382,7 @@ impl LauncherState {
     }
 
     /// Builds the centered Material Design 3 Search View launcher panel.
-    pub fn build_panel(&self, theme: &M3Theme) -> GlassPanel {
+    pub fn build_panel(&self, theme: &M3Theme) -> UiPanel {
         let search_line = if self.query.is_empty() {
             "Search applications...".to_string()
         } else {
@@ -394,7 +394,7 @@ impl LauncherState {
             theme.on_surface
         };
 
-        let search_bar = GlassNode::card()
+        let search_bar = UiNode::card()
             .padding_x(18.0)
             .padding_y(16.0)
             .gap(14.0)
@@ -402,19 +402,19 @@ impl LauncherState {
             .bg_color(theme.surface_container_high)
             .border_color([0, 0, 0, 0])
             .child(
-                GlassNode::text("←")
+                UiNode::text("←")
                     .font_size(18.0)
                     .color(theme.on_surface_variant)
                     .interactive_id("back"),
             )
             .child(
-                GlassNode::text(search_line)
+                UiNode::text(search_line)
                     .font_size(15.5)
                     .color(search_color),
             )
-            .child(GlassNode::spacer())
+            .child(UiNode::spacer())
             .child(
-                GlassNode::text("×")
+                UiNode::text("×")
                     .font_size(20.0)
                     .color(theme.on_surface_variant)
                     .interactive_id("clear"),
@@ -429,7 +429,7 @@ impl LauncherState {
         ];
 
         let animated_gap = (self.gap_spring.pos as f32).clamp(2.0, 18.0);
-        let mut root_col = GlassNode::column()
+        let mut root_col = UiNode::column()
             .padding_x(0.0)
             .padding_y(0.0)
             .gap(if self.is_search_mode() { animated_gap } else { 6.0 })
@@ -438,14 +438,14 @@ impl LauncherState {
         if self.is_search_mode() {
             if self.filtered.is_empty() {
                 root_col = root_col.child(
-                    GlassNode::card()
+                    UiNode::card()
                         .padding_x(16.0)
                         .padding_y(18.0)
                         .corner_radius(18.0)
                         .bg_color(theme.surface_container_high)
                         .border_color([0, 0, 0, 0])
                         .child(
-                            GlassNode::text("No matching applications")
+                            UiNode::text("No matching applications")
                                 .font_size(14.0)
                                 .color(theme.on_surface_variant),
                         ),
@@ -477,20 +477,20 @@ impl LauncherState {
                         )
                     };
 
-                    let text_col = GlassNode::column()
+                    let text_col = UiNode::column()
                         .gap(2.0)
                         .child(
-                            GlassNode::text(truncate_str(&app.name, 38))
+                            UiNode::text(truncate_str(&app.name, 38))
                                 .font_size(14.5)
                                 .color(title_color),
                         )
                         .child(
-                            GlassNode::text(truncate_str(&app.subtitle, 48))
+                            UiNode::text(truncate_str(&app.subtitle, 48))
                                 .font_size(12.0)
                                 .color(sub_color),
                         );
 
-                    let card = GlassNode::card()
+                    let card = UiNode::card()
                         .padding_x(14.0)
                         .padding_y(10.0)
                         .gap(14.0)
@@ -505,21 +505,21 @@ impl LauncherState {
                 }
             }
         } else {
-            let mut results_col = GlassNode::column()
+            let mut results_col = UiNode::column()
                 .padding_x(4.0)
                 .padding_y(2.0)
                 .gap(2.0);
 
             if self.filtered.is_empty() {
                 results_col = results_col.child(
-                    GlassNode::card()
+                    UiNode::card()
                         .padding_x(14.0)
                         .padding_y(16.0)
                         .corner_radius(14.0)
                         .bg_color([0, 0, 0, 0])
                         .border_color([0, 0, 0, 0])
                         .child(
-                            GlassNode::text("No matching applications")
+                            UiNode::text("No matching applications")
                                 .font_size(14.0)
                                 .color(theme.on_surface_variant),
                         ),
@@ -551,20 +551,20 @@ impl LauncherState {
                         )
                     };
 
-                    let text_col = GlassNode::column()
+                    let text_col = UiNode::column()
                         .gap(2.0)
                         .child(
-                            GlassNode::text(truncate_str(&app.name, 38))
+                            UiNode::text(truncate_str(&app.name, 38))
                                 .font_size(14.5)
                                 .color(title_color),
                         )
                         .child(
-                            GlassNode::text(truncate_str(&app.subtitle, 48))
+                            UiNode::text(truncate_str(&app.subtitle, 48))
                                 .font_size(12.0)
                                 .color(sub_color),
                         );
 
-                    let row_card = GlassNode::card()
+                    let row_card = UiNode::card()
                         .padding_x(12.0)
                         .padding_y(8.0)
                         .gap(14.0)
@@ -579,7 +579,7 @@ impl LauncherState {
                 }
             }
 
-            let results_card = GlassNode::card()
+            let results_card = UiNode::card()
                 .padding_x(8.0)
                 .padding_y(10.0)
                 .gap(0.0)
@@ -593,7 +593,7 @@ impl LauncherState {
 
         let panel_h = (self.height_spring.pos as f32).max(SEARCH_BAR_HEIGHT);
 
-        GlassPanel::new("launcher")
+        UiPanel::new("launcher")
             .anchor(Anchor::Center)
             .width(480.0)
             .height(panel_h)

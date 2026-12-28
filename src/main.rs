@@ -14,12 +14,20 @@ use std::{env, process::Stdio, sync::Arc, time::Duration};
 use calloop::{channel::Event as ChannelEvent, EventLoop};
 use smithay::{
     backend::{
-        renderer::gles::GlesRenderer,
+        egl::context::GlAttributes,
+        renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
         winit::{self, WinitEvent},
     },
     input::keyboard::XkbConfig,
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
-    reexports::{wayland_server::Display, winit::platform::pump_events::PumpStatus},
+    reexports::{
+        wayland_server::Display,
+        winit::{
+            dpi::LogicalSize,
+            platform::pump_events::PumpStatus,
+            window::Window as WinitWindow,
+        },
+    },
     utils::Transform,
     wayland::socket::ListeningSocketSource,
     xwayland::{X11Wm, XWayland, XWaylandEvent},
@@ -187,7 +195,18 @@ fn run_winit(
     display: &mut Display<HorizonState>,
     state: &mut HorizonState,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut backend, mut winit_loop) = winit::init::<GlesRenderer>()?;
+    let attrs = WinitWindow::default_attributes()
+        .with_inner_size(LogicalSize::new(1280.0, 800.0))
+        .with_title("Horizon-WM")
+        .with_visible(true);
+    let gl_attr = GlAttributes {
+        version: (3, 0),
+        profile: None,
+        debug: cfg!(debug_assertions),
+        vsync: true,
+    };
+    let (mut backend, mut winit_loop) =
+        winit::init_from_attributes_with_gl_attr::<GlesRenderer>(attrs, gl_attr)?;
     let formats = backend
         .renderer()
         .egl_context()
@@ -196,6 +215,7 @@ fn run_winit(
     state.init_dmabuf(formats, None);
     let initial_size = backend.window_size();
     state.output_size = (initial_size.w, initial_size.h);
+    let mut damage_tracker = OutputDamageTracker::new(initial_size, 1.0, Transform::Flipped180);
 
     let output = Output::new(
         "winit-1".to_string(),
@@ -219,6 +239,7 @@ fn run_winit(
     output.set_preferred(mode);
     output.create_global::<HorizonState>(&state.display_handle);
     state.space.map_output(&output, (0, 0));
+    state.restore_wallpaper();
 
     info!("Horizon-WM started (winit backend)");
 
@@ -232,12 +253,16 @@ fn run_winit(
             }
             WinitEvent::Resized { size, .. } => {
                 state.output_size = (size.w, size.h);
+                damage_tracker = OutputDamageTracker::new(size, 1.0, Transform::Flipped180);
                 let new_mode = OutputMode {
                     size,
                     refresh: 60_000,
                 };
                 output.change_current_state(Some(new_mode), None, None, None);
                 output.set_preferred(new_mode);
+                if state.mode == layout::Mode::Tiling {
+                    state.relayout_tiling(true);
+                }
             }
             WinitEvent::Focus(_) | WinitEvent::Redraw => {}
         });
@@ -250,16 +275,15 @@ fn run_winit(
             }
         }
 
-        state.update_frame_state();
-        render::render_frame(&mut backend, state);
-
         display.dispatch_clients(state)?;
+        state.update_frame_state();
+        let submitted = render::render_frame(&mut backend, &mut damage_tracker, state);
         display.flush_clients()?;
 
-        let wait = if state.is_animating() {
-            Duration::from_millis(2)
+        let wait = if submitted || state.is_animating() {
+            Duration::from_millis(1)
         } else {
-            Duration::from_millis(16)
+            Duration::from_millis(4)
         };
         event_loop.dispatch(Some(wait), state)?;
     }

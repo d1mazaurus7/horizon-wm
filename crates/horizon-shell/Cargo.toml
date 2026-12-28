@@ -7,5 +7,5 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-horizon-glass = { path = "../horizon-glass" }
+horizon-ui = { path = "../horizon-ui" }
 serde_json = "1.0"

@@ -18,6 +18,7 @@ pub enum IpcCommand {
     ModeTiling,
     ModeCanvas,
     ModeToggle,
+    ReloadConfig,
     Spawn(String),
     Ping,
 }
@@ -127,7 +128,26 @@ fn parse_command(raw: &str) -> Option<IpcCommand> {
             "toggle" => Some(IpcCommand::ModeToggle),
             _ => None,
         },
+        "change-mode-tiling" | "change_mode_tiling" => Some(IpcCommand::ModeTiling),
+        "change-mode-canvas" | "change_mode_canvas" => Some(IpcCommand::ModeCanvas),
+        "change-mode-toggle" | "change_mode_toggle" => Some(IpcCommand::ModeToggle),
+        "reload-config" | "reload_config" | "reload" => Some(IpcCommand::ReloadConfig),
         "spawn" if !rest.is_empty() => Some(IpcCommand::Spawn(rest.to_string())),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_change_mode_ipc_commands() {
+        assert!(matches!(parse_command("change-mode-tiling"), Some(IpcCommand::ModeTiling)));
+        assert!(matches!(parse_command("change-mode-canvas"), Some(IpcCommand::ModeCanvas)));
+        assert!(matches!(parse_command("change-mode-toggle"), Some(IpcCommand::ModeToggle)));
+        assert!(matches!(parse_command("mode tiling"), Some(IpcCommand::ModeTiling)));
+        assert!(matches!(parse_command("mode canvas"), Some(IpcCommand::ModeCanvas)));
+        assert!(matches!(parse_command("mode toggle"), Some(IpcCommand::ModeToggle)));
     }
 }

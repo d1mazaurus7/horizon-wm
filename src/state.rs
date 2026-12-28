@@ -139,21 +139,23 @@ pub struct HorizonState {
     pub space: Space<Window>,
 
     pub mode: Mode,
+    pub mode_anim: Option<f64>,
+    pub saved_canvas_camera: Option<((f64, f64), f64)>,
     pub windows: Vec<WindowState>,
     pub layer_surfaces: Vec<LayerSurface>,
     pub popups: PopupManager,
     pub notifications: NotificationManager,
-    pub glass_runtime: horizon_glass::GlassRuntime,
+    pub ui_runtime: horizon_ui::UiRuntime,
     pub launcher: LauncherState,
     pub screenshot: ScreenshotState,
     pub ipc_socket_path: Option<std::path::PathBuf>,
     shell_reloader: ShellReloader,
-    glass_last_mode: Option<Mode>,
-    glass_last_size: (i32, i32),
-    glass_last_config: Option<crate::config::GlassConfig>,
-    glass_last_launcher_rev: u64,
-    glass_last_time_check: Instant,
-    glass_time_str: String,
+    ui_last_mode: Option<Mode>,
+    ui_last_size: (i32, i32),
+    ui_last_config: Option<crate::config::UiConfig>,
+    ui_last_launcher_rev: u64,
+    ui_last_time_check: Instant,
+    ui_time_str: String,
     pub config: HorizonConfig,
     pub config_watcher: ConfigWatcher,
     pub active_window_idx: Option<usize>,
@@ -173,7 +175,7 @@ pub struct HorizonState {
     pub is_panning: bool,
     pub dragging_window: Option<(usize, (f64, f64))>,
     pub resizing_window: Option<(usize, (f64, f64), (i32, i32))>,
-    pub last_resize_configure: Instant,
+    pub pending_resize_size: Option<(usize, (i32, i32))>,
     pub last_resize_size: (i32, i32),
 
     pub socket_name: String,
@@ -241,21 +243,23 @@ impl HorizonState {
             seat,
             space: Space::default(),
             mode: Mode::Canvas,
+            mode_anim: None,
+            saved_canvas_camera: None,
             windows: Vec::new(),
             layer_surfaces: Vec::new(),
             popups: PopupManager::default(),
             notifications,
-            glass_runtime: horizon_glass::GlassRuntime::new(),
+            ui_runtime: horizon_ui::UiRuntime::new(),
             launcher: LauncherState::new(),
             screenshot: ScreenshotState::new(),
             ipc_socket_path: None,
             shell_reloader: ShellReloader::new(),
-            glass_last_mode: None,
-            glass_last_size: (0, 0),
-            glass_last_config: None,
-            glass_last_launcher_rev: u64::MAX,
-            glass_last_time_check: Instant::now(),
-            glass_time_str: String::new(),
+            ui_last_mode: None,
+            ui_last_size: (0, 0),
+            ui_last_config: None,
+            ui_last_launcher_rev: u64::MAX,
+            ui_last_time_check: Instant::now(),
+            ui_time_str: String::new(),
             config,
             config_watcher,
             active_window_idx: None,
@@ -274,7 +278,7 @@ impl HorizonState {
             is_panning: false,
             dragging_window: None,
             resizing_window: None,
-            last_resize_configure: Instant::now(),
+            pending_resize_size: None,
             last_resize_size: (0, 0),
             socket_name,
             start_time: Instant::now(),
@@ -339,34 +343,40 @@ impl HorizonState {
             .windows
             .iter()
             .any(|w| w.is_closing || w.anim_open < 1.0);
-        zoom_active || camera_active || windows_active || self.launcher.is_animating()
+        zoom_active
+            || camera_active
+            || windows_active
+            || self.mode_anim.is_some()
+            || self.launcher.is_animating()
+            || self.resizing_window.is_some()
+            || self.pending_resize_size.is_some()
     }
 
-    /// Updates the `horizon-glass` top-bar panel when mode, output size, or clock minute changes.
-    pub fn sync_glass_panels(&mut self) {
+    /// Updates the `horizon-ui` top-bar panel when mode, output size, or clock minute changes.
+    pub fn sync_ui_panels(&mut self) {
         let mut time_changed = false;
-        if self.glass_time_str.is_empty() || self.glass_last_time_check.elapsed().as_secs() >= 5 {
-            self.glass_last_time_check = Instant::now();
+        if self.ui_time_str.is_empty() || self.ui_last_time_check.elapsed().as_secs() >= 5 {
+            self.ui_last_time_check = Instant::now();
             if let Ok(out) = Command::new("date").arg("+%H:%M").output() {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() && s != self.glass_time_str {
-                    self.glass_time_str = s;
+                if !s.is_empty() && s != self.ui_time_str {
+                    self.ui_time_str = s;
                     time_changed = true;
                 }
             }
-            if self.glass_time_str.is_empty() {
-                self.glass_time_str = "--:--".to_string();
+            if self.ui_time_str.is_empty() {
+                self.ui_time_str = "--:--".to_string();
                 time_changed = true;
             }
         }
 
         let reloaded = self.shell_reloader.poll_reload();
-        let theme_changed = self.glass_runtime.poll_theme_reload();
-        let mode_changed = self.glass_last_mode != Some(self.mode);
-        let size_changed = self.glass_last_size != self.output_size;
-        let config_changed = self.glass_last_config.as_ref() != Some(&self.config.glass);
+        let theme_changed = self.ui_runtime.poll_theme_reload();
+        let mode_changed = self.ui_last_mode != Some(self.mode);
+        let size_changed = self.ui_last_size != self.output_size;
+        let config_changed = self.ui_last_config.as_ref() != Some(&self.config.ui);
         let launcher_rev = self.launcher.revision();
-        let launcher_changed = self.glass_last_launcher_rev != launcher_rev;
+        let launcher_changed = self.ui_last_launcher_rev != launcher_rev;
 
         if reloaded
             || theme_changed
@@ -376,39 +386,39 @@ impl HorizonState {
             || config_changed
             || launcher_changed
         {
-            self.glass_last_mode = Some(self.mode);
-            self.glass_last_size = self.output_size;
-            self.glass_last_config = Some(self.config.glass.clone());
-            self.glass_last_launcher_rev = launcher_rev;
+            self.ui_last_mode = Some(self.mode);
+            self.ui_last_size = self.output_size;
+            self.ui_last_config = Some(self.config.ui.clone());
+            self.ui_last_launcher_rev = launcher_rev;
 
-            if !self.config.glass.enabled && !self.launcher.is_visible() {
-                self.glass_runtime.set_panels(Vec::new(), self.output_size);
+            if !self.config.ui.enabled && !self.launcher.is_visible() {
+                self.ui_runtime.set_panels(Vec::new(), self.output_size);
                 return;
             }
 
-            let theme = self.glass_runtime.theme().clone();
+            let theme = self.ui_runtime.theme().clone();
             let mode_label = match self.mode {
                 Mode::Tiling => "Tiling",
                 Mode::Canvas => "Canvas",
             };
-            let mut panels = if self.config.glass.enabled {
+            let mut panels = if self.config.ui.enabled {
                 self.shell_reloader
-                    .build_panels(mode_label, &self.glass_time_str, &theme)
+                    .build_panels(mode_label, &self.ui_time_str, &theme)
                     .unwrap_or_else(|| {
                         let bar_height = 40.0;
-                        let mode_pill = horizon_glass::GlassNode::card()
+                        let mode_pill = horizon_ui::UiNode::card()
                             .padding_x(12.0)
                             .padding_y(4.0)
                             .corner_radius(14.0)
                             .bg_color(theme.primary_container)
                             .border_color([0, 0, 0, 0])
                             .child(
-                                horizon_glass::GlassNode::text(mode_label)
+                                horizon_ui::UiNode::text(mode_label)
                                     .font_size(13.0)
                                     .color(theme.on_primary_container),
                             );
-                        vec![horizon_glass::GlassPanel::new("top-bar")
-                            .anchor(horizon_glass::Anchor::Top)
+                        vec![horizon_ui::UiPanel::new("top-bar")
+                            .anchor(horizon_ui::Anchor::Top)
                             .margin(12.0)
                             .height(bar_height)
                             .corner_radius(bar_height / 2.0)
@@ -417,14 +427,14 @@ impl HorizonState {
                             .border_width(1.0)
                             .shadow(0.28, 14.0, [0.0, 4.0])
                             .child(
-                                horizon_glass::GlassNode::row()
+                                horizon_ui::UiNode::row()
                                     .padding_x(16.0)
                                     .padding_y(6.0)
                                     .gap(12.0)
                                     .child(mode_pill)
-                                    .child(horizon_glass::GlassNode::spacer())
+                                    .child(horizon_ui::UiNode::spacer())
                                     .child(
-                                        horizon_glass::GlassNode::text(&self.glass_time_str)
+                                        horizon_ui::UiNode::text(&self.ui_time_str)
                                             .font_size(14.0)
                                             .color(theme.on_surface),
                                     ),
@@ -438,7 +448,7 @@ impl HorizonState {
                 panels.push(self.launcher.build_panel(&theme));
             }
 
-            let cfg = &self.config.glass;
+            let cfg = &self.config.ui;
             for panel in &mut panels {
                 if panel.id == "launcher" {
                     continue;
@@ -457,7 +467,7 @@ impl HorizonState {
                 }
             }
 
-            self.glass_runtime.set_panels(panels, self.output_size);
+            self.ui_runtime.set_panels(panels, self.output_size);
         }
     }
 
@@ -535,28 +545,54 @@ impl HorizonState {
         self.pan_samples.clear();
     }
 
-    /// Updates config hot-reload, camera inertia, target centering, notifications, and window animations.
-    pub fn update_frame_state(&mut self) {
-        if let Some(new_cfg) = self.config_watcher.poll_reload() {
-            let kb_changed = new_cfg.keyboard != self.config.keyboard;
-            self.config = new_cfg;
-            if kb_changed {
-                if let Some(keyboard) = self.seat.get_keyboard() {
-                    let kb = self.config.keyboard.clone();
-                    let xkb = XkbConfig {
-                        rules: "",
-                        model: &kb.model,
-                        layout: &kb.layout,
-                        variant: &kb.variant,
-                        options: (!kb.options.is_empty()).then(|| kb.options.clone()),
-                    };
-                    if let Err(err) = keyboard.set_xkb_config(self, xkb) {
-                        error!(?err, "Failed to apply reloaded XKB config");
-                    } else {
-                        info!(layout = %kb.layout, "Reloaded keyboard layout");
-                    }
+    fn apply_reloaded_config(&mut self, new_cfg: HorizonConfig) {
+        let kb_changed = new_cfg.keyboard != self.config.keyboard;
+        let ui_changed = new_cfg.ui.enabled != self.config.ui.enabled;
+        self.config = new_cfg;
+        if kb_changed {
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                let kb = self.config.keyboard.clone();
+                let xkb = XkbConfig {
+                    rules: "",
+                    model: &kb.model,
+                    layout: &kb.layout,
+                    variant: &kb.variant,
+                    options: (!kb.options.is_empty()).then(|| kb.options.clone()),
+                };
+                if let Err(err) = keyboard.set_xkb_config(self, xkb) {
+                    error!(?err, "Failed to apply reloaded XKB config");
+                } else {
+                    info!(layout = %kb.layout, "Reloaded keyboard layout");
                 }
             }
+        }
+        if ui_changed && self.mode == Mode::Tiling {
+            self.relayout_tiling(true);
+        }
+    }
+
+    /// Updates config hot-reload, camera inertia, target centering, notifications, and window animations.
+    pub fn update_frame_state(&mut self) {
+        if let Some((idx, size)) = self.pending_resize_size.take() {
+            if idx < self.windows.len() && size != self.last_resize_size {
+                self.last_resize_size = size;
+                if let Some(toplevel) = self.windows[idx].window.toplevel() {
+                    toplevel.with_pending_state(|s| {
+                        s.states.set(xdg_toplevel::State::Resizing);
+                        s.size = Some(size.into());
+                    });
+                    toplevel.send_configure();
+                } else if let Some(x11) = self.windows[idx].window.x11_surface() {
+                    let pos = self.windows[idx].canvas_pos;
+                    let _ = x11.configure(Rectangle::new(
+                        (pos.0.round() as i32, pos.1.round() as i32).into(),
+                        size.into(),
+                    ));
+                }
+            }
+        }
+        if let Some(new_cfg) = self.config_watcher.poll_reload() {
+            self.apply_reloaded_config(new_cfg);
         }
         self.notifications.tick();
         let now = Instant::now();
@@ -566,7 +602,7 @@ impl HorizonState {
         let anim_enabled = self.config.animations.enabled;
         let anim_speed = self.config.animations.speed.max(0.1);
         self.launcher.tick(dt * anim_speed, anim_enabled);
-        self.sync_glass_panels();
+        self.sync_ui_panels();
 
         // Spring-animated zoom in log-space around `zoom_anchor`
         let old_zoom = self.zoom;
@@ -643,6 +679,69 @@ impl HorizonState {
             }
         }
 
+        // Mode transition morphing between Infinite Canvas and Tiling
+        if let Some(progress) = self.mode_anim {
+            let next_progress = if anim_enabled {
+                (progress + (dt * anim_speed) / 0.25).min(1.0)
+            } else {
+                1.0
+            };
+            let k = layout::ease_out_cubic(next_progress);
+            for win in &mut self.windows {
+                if win.is_fullscreen
+                    || win
+                        .window
+                        .x11_surface()
+                        .is_some_and(|x| x.is_override_redirect())
+                {
+                    continue;
+                }
+                let target = match self.mode {
+                    Mode::Tiling => win.tiling_rect,
+                    Mode::Canvas => Rectangle::new(
+                        win.canvas_pos.into(),
+                        (win.canvas_size.0.max(1) as f64, win.canvas_size.1.max(1) as f64).into(),
+                    ),
+                };
+                let start = win.anim_start_rect;
+                win.current_rect = Rectangle::new(
+                    (
+                        start.loc.x + (target.loc.x - start.loc.x) * k,
+                        start.loc.y + (target.loc.y - start.loc.y) * k,
+                    )
+                        .into(),
+                    (
+                        start.size.w + (target.size.w - start.size.w) * k,
+                        start.size.h + (target.size.h - start.size.h) * k,
+                    )
+                        .into(),
+                );
+            }
+            if next_progress >= 1.0 {
+                self.mode_anim = None;
+            } else {
+                self.mode_anim = Some(next_progress);
+            }
+        } else {
+            for win in &mut self.windows {
+                if win.is_fullscreen
+                    || win
+                        .window
+                        .x11_surface()
+                        .is_some_and(|x| x.is_override_redirect())
+                {
+                    continue;
+                }
+                win.current_rect = match self.mode {
+                    Mode::Tiling => win.tiling_rect,
+                    Mode::Canvas => Rectangle::new(
+                        win.canvas_pos.into(),
+                        (win.canvas_size.0.max(1) as f64, win.canvas_size.1.max(1) as f64).into(),
+                    ),
+                };
+            }
+        }
+
         if self.is_panning {
             return;
         }
@@ -682,6 +781,257 @@ impl HorizonState {
         }
     }
 
+    /// Returns top inset in logical pixels for Tiling mode (accounting for the UI top bar if enabled).
+    pub fn tiling_top_inset(&self) -> f64 {
+        if self.config.ui.enabled {
+            52.0 + layout::CANVAS_GAP
+        } else {
+            layout::CANVAS_GAP
+        }
+    }
+
+    fn configure_window_rect(win: &WindowState, pos: (i32, i32), size: (i32, i32)) {
+        if win.is_fullscreen || win.is_closing {
+            return;
+        }
+        if let Some(toplevel) = win.window.toplevel() {
+            toplevel.with_pending_state(|s| {
+                s.size = Some(size.into());
+            });
+            toplevel.send_configure();
+        } else if let Some(x11) = win.window.x11_surface() {
+            if !x11.is_override_redirect() {
+                let _ = x11.configure(Rectangle::new(pos.into(), size.into()));
+            }
+        }
+    }
+
+    /// Recomputes Niri-style horizontal tiling rectangles and optionally configures all clients.
+    pub fn relayout_tiling(&mut self, configure_clients: bool) {
+        let top_inset = self.tiling_top_inset();
+        layout::compute_tiling_rects(&mut self.windows, self.output_size, top_inset);
+        if configure_clients {
+            for win in &self.windows {
+                let pos = (
+                    win.tiling_rect.loc.x.round() as i32,
+                    win.tiling_rect.loc.y.round() as i32,
+                );
+                let size = (
+                    win.tiling_rect.size.w.round().max(1.0) as i32,
+                    win.tiling_rect.size.h.round().max(1.0) as i32,
+                );
+                Self::configure_window_rect(win, pos, size);
+            }
+        }
+        if self.mode_anim.is_none() {
+            for win in &mut self.windows {
+                if !win.is_fullscreen
+                    && !win
+                        .window
+                        .x11_surface()
+                        .is_some_and(|x| x.is_override_redirect())
+                {
+                    win.current_rect = win.tiling_rect;
+                }
+            }
+        }
+        self.scroll_tiling_camera_to_active();
+    }
+
+    /// Scrolls the Tiling mode horizontal camera so that `idx` is fully visible within the viewport.
+    pub fn scroll_tiling_camera_to_window(&mut self, idx: usize) {
+        if self.mode != Mode::Tiling || idx >= self.windows.len() {
+            return;
+        }
+        let win = &self.windows[idx];
+        if win.is_closing
+            || win
+                .window
+                .x11_surface()
+                .is_some_and(|x| x.is_override_redirect())
+        {
+            return;
+        }
+
+        let gap = layout::CANVAS_GAP;
+        let out_w = self.output_size.0.max(1) as f64;
+        let win_left = win.tiling_rect.loc.x;
+        let win_right = win_left + win.tiling_rect.size.w;
+
+        let cur_cam_x = self.camera_target.map(|t| t.0).unwrap_or(self.camera_offset.0);
+        let mut target_x = cur_cam_x;
+
+        if win.tiling_rect.size.w + 2.0 * gap >= out_w {
+            target_x = win_left - gap;
+        } else if win_left - gap < cur_cam_x {
+            target_x = win_left - gap;
+        } else if win_right + gap > cur_cam_x + out_w {
+            target_x = win_right + gap - out_w;
+        }
+        target_x = target_x.max(0.0);
+
+        self.camera_velocity = (0.0, 0.0);
+        if !self.config.animations.enabled {
+            self.camera_offset = (target_x, 0.0);
+            self.camera_target = None;
+        } else {
+            self.camera_target = Some((target_x, 0.0));
+        }
+    }
+
+    /// Scrolls the Tiling mode camera to the currently active window (or resets to `(0, 0)` if none).
+    pub fn scroll_tiling_camera_to_active(&mut self) {
+        if self.mode != Mode::Tiling {
+            return;
+        }
+        if let Some(idx) = self.active_window_idx {
+            self.scroll_tiling_camera_to_window(idx);
+        } else {
+            self.camera_velocity = (0.0, 0.0);
+            if !self.config.animations.enabled {
+                self.camera_offset = (0.0, 0.0);
+                self.camera_target = None;
+            } else {
+                self.camera_target = Some((0.0, 0.0));
+            }
+        }
+    }
+
+    /// Switches focus in Tiling mode to the previous (`delta < 0`) or next (`delta > 0`) window in the strip.
+    pub fn focus_tiling_neighbor(&mut self, delta: isize) {
+        if self.mode != Mode::Tiling || delta == 0 {
+            return;
+        }
+        let mut order: Vec<(usize, usize)> = self
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                !w.is_closing
+                    && !w
+                        .window
+                        .x11_surface()
+                        .is_some_and(|x| x.is_override_redirect())
+            })
+            .map(|(idx, w)| (w.tile_index, idx))
+            .collect();
+        if order.is_empty() {
+            return;
+        }
+        order.sort_by_key(|&(tile_idx, idx)| (tile_idx, idx));
+
+        let current_pos = self
+            .active_window_idx
+            .and_then(|active| order.iter().position(|&(_, idx)| idx == active))
+            .unwrap_or(order.len() - 1);
+
+        let target_pos = if delta < 0 {
+            current_pos.saturating_sub((-delta) as usize)
+        } else {
+            (current_pos + delta as usize).min(order.len() - 1)
+        };
+
+        let target_idx = order[target_pos].1;
+        self.focus_window_idx(Some(target_idx));
+        if let Some(active) = self.active_window_idx {
+            self.scroll_tiling_camera_to_window(active);
+        }
+    }
+
+    /// Switches between `Mode::Canvas` and `Mode::Tiling` with smooth rect & camera morphing.
+    pub fn set_mode(&mut self, new_mode: Mode) {
+        if self.mode == new_mode {
+            return;
+        }
+
+        let anim_enabled = self.config.animations.enabled;
+        match new_mode {
+            Mode::Tiling => {
+                self.saved_canvas_camera = Some((self.camera_offset, self.zoom));
+                self.is_panning = false;
+                self.dragging_window = None;
+                self.resizing_window = None;
+                self.pending_resize_size = None;
+                self.camera_velocity = (0.0, 0.0);
+                self.zoom_anchor = (
+                    self.output_size.0.max(1) as f64 / 2.0,
+                    self.output_size.1.max(1) as f64 / 2.0,
+                );
+                self.zoom_target = 1.0;
+                if !anim_enabled {
+                    self.zoom = 1.0;
+                    self.zoom_velocity = 0.0;
+                }
+            }
+            Mode::Canvas => {
+                self.camera_velocity = (0.0, 0.0);
+                if let Some((saved_cam, saved_zoom)) = self.saved_canvas_camera.take() {
+                    if !anim_enabled {
+                        self.camera_offset = saved_cam;
+                        self.camera_target = None;
+                        self.zoom = saved_zoom;
+                        self.zoom_target = saved_zoom;
+                        self.zoom_velocity = 0.0;
+                    } else {
+                        self.camera_target = Some(saved_cam);
+                        self.zoom_target = saved_zoom;
+                    }
+                }
+            }
+        }
+
+        self.mode = new_mode;
+        for win in &mut self.windows {
+            win.anim_start_rect = win.current_rect;
+        }
+
+        if new_mode == Mode::Tiling {
+            self.relayout_tiling(true);
+        } else {
+            for win in &self.windows {
+                let pos = (
+                    win.canvas_pos.0.round() as i32,
+                    win.canvas_pos.1.round() as i32,
+                );
+                let size = (win.canvas_size.0.max(1), win.canvas_size.1.max(1));
+                Self::configure_window_rect(win, pos, size);
+            }
+        }
+
+        if anim_enabled {
+            self.mode_anim = Some(0.0);
+        } else {
+            self.mode_anim = None;
+            for win in &mut self.windows {
+                if win.is_fullscreen
+                    || win
+                        .window
+                        .x11_surface()
+                        .is_some_and(|x| x.is_override_redirect())
+                {
+                    continue;
+                }
+                win.current_rect = match new_mode {
+                    Mode::Tiling => win.tiling_rect,
+                    Mode::Canvas => Rectangle::new(
+                        win.canvas_pos.into(),
+                        (win.canvas_size.0.max(1) as f64, win.canvas_size.1.max(1) as f64).into(),
+                    ),
+                };
+            }
+        }
+        info!(mode = ?self.mode, "Switched window management mode");
+    }
+
+    /// Toggles between `Mode::Canvas` and `Mode::Tiling`.
+    pub fn toggle_mode(&mut self) {
+        let next = match self.mode {
+            Mode::Tiling => Mode::Canvas,
+            Mode::Canvas => Mode::Tiling,
+        };
+        self.set_mode(next);
+    }
+
     /// Smoothly pans the camera so that window `idx` is centered on screen.
     pub fn focus_camera_on_window(&mut self, idx: usize) {
         if idx >= self.windows.len() {
@@ -690,9 +1040,16 @@ impl HorizonState {
         let idx = self.raise_window(idx);
         self.focus_window_idx(Some(idx));
 
+        if self.mode == Mode::Tiling {
+            if let Some(active) = self.active_window_idx {
+                self.scroll_tiling_camera_to_window(active);
+            }
+            return;
+        }
+
         let win = &self.windows[idx];
-        let win_center_x = win.canvas_pos.0 + win.canvas_size.0.max(1) as f64 / 2.0;
-        let win_center_y = win.canvas_pos.1 + win.canvas_size.1.max(1) as f64 / 2.0;
+        let win_center_x = win.current_rect.loc.x + win.current_rect.size.w.max(1.0) / 2.0;
+        let win_center_y = win.current_rect.loc.y + win.current_rect.size.h.max(1.0) / 2.0;
         let half_w = (self.output_size.0.max(1) as f64 / 2.0) / self.zoom;
         let half_h = (self.output_size.1.max(1) as f64 / 2.0) / self.zoom;
 
@@ -746,18 +1103,27 @@ impl HorizonState {
             self.windows[idx].is_fullscreen = false;
             self.windows[idx].canvas_pos = saved_pos;
             self.windows[idx].canvas_size = saved_size;
+            let (restore_pos, restore_size) = if self.mode == Mode::Tiling {
+                let rect = self.windows[idx].tiling_rect;
+                (
+                    (rect.loc.x.round() as i32, rect.loc.y.round() as i32),
+                    (rect.size.w.round().max(1.0) as i32, rect.size.h.round().max(1.0) as i32),
+                )
+            } else {
+                (
+                    (saved_pos.0.round() as i32, saved_pos.1.round() as i32),
+                    saved_size,
+                )
+            };
             if let Some(toplevel) = self.windows[idx].window.toplevel() {
                 toplevel.with_pending_state(|s| {
                     s.states.unset(xdg_toplevel::State::Fullscreen);
-                    s.size = Some(saved_size.into());
+                    s.size = Some(restore_size.into());
                 });
                 toplevel.send_configure();
             } else if let Some(x11) = self.windows[idx].window.x11_surface() {
                 let _ = x11.set_fullscreen(false);
-                let _ = x11.configure(Rectangle::new(
-                    (saved_pos.0.round() as i32, saved_pos.1.round() as i32).into(),
-                    saved_size.into(),
-                ));
+                let _ = x11.configure(Rectangle::new(restore_pos.into(), restore_size.into()));
             }
         } else {
             let cur_pos = self.windows[idx].canvas_pos;
@@ -862,10 +1228,10 @@ impl HorizonState {
                 continue;
             }
 
-            let wx = win.canvas_pos.0;
-            let wy = win.canvas_pos.1;
-            let ww = win.canvas_size.0.max(1) as f64;
-            let wh = win.canvas_size.1.max(1) as f64;
+            let wx = win.current_rect.loc.x;
+            let wy = win.current_rect.loc.y;
+            let ww = win.current_rect.size.w.max(1.0);
+            let wh = win.current_rect.size.h.max(1.0);
 
             if world.0 >= wx && world.0 < wx + ww && world.1 >= wy && world.1 < wy + wh {
                 return Some((idx, (world.0 - wx, world.1 - wy)));
@@ -890,7 +1256,7 @@ impl HorizonState {
             let (base_x, base_y, check_pos) = if win.is_fullscreen {
                 (0.0, 0.0, screen_pos)
             } else {
-                (win.canvas_pos.0, win.canvas_pos.1, world)
+                (win.current_rect.loc.x, win.current_rect.loc.y, world)
             };
             let surf_x = base_x - geo.loc.x as f64;
             let surf_y = base_y - geo.loc.y as f64;
@@ -983,10 +1349,10 @@ impl HorizonState {
         self.spawn_shell_command(&self.config.keybinds.terminal_cmd);
     }
 
-    /// Spawns configured launcher or toggles the built-in glass launcher.
+    /// Spawns configured launcher or toggles the built-in UI launcher.
     pub fn spawn_launcher(&mut self) {
         let cmd = self.config.keybinds.launcher_cmd.trim().to_ascii_lowercase();
-        if cmd.is_empty() || matches!(cmd.as_str(), "internal" | "glass" | "horizon-launcher") {
+        if cmd.is_empty() || matches!(cmd.as_str(), "internal" | "ui" | "horizon-launcher") {
             self.launcher.toggle();
         } else {
             let line = self.config.keybinds.launcher_cmd.clone();
@@ -994,7 +1360,7 @@ impl HorizonState {
         }
     }
 
-    /// Launches a desktop application entry and closes the glass launcher.
+    /// Launches a desktop application entry and closes the UI launcher.
     pub fn launch_app(&mut self, exec: &str, terminal: bool) {
         if terminal {
             let full = format!("{} -e {}", self.config.keybinds.terminal_cmd, exec);
@@ -1037,20 +1403,24 @@ impl HorizonState {
                 "ok: launcher closed".to_string()
             }
             IpcCommand::ModeTiling => {
-                self.mode = Mode::Tiling;
+                self.set_mode(Mode::Tiling);
                 "ok: mode tiling".to_string()
             }
             IpcCommand::ModeCanvas => {
-                self.mode = Mode::Canvas;
+                self.set_mode(Mode::Canvas);
                 "ok: mode canvas".to_string()
             }
             IpcCommand::ModeToggle => {
-                self.mode = match self.mode {
-                    Mode::Tiling => Mode::Canvas,
-                    Mode::Canvas => Mode::Tiling,
-                };
+                self.toggle_mode();
                 format!("ok: mode {:?}", self.mode)
             }
+            IpcCommand::ReloadConfig => match self.config_watcher.reload_now() {
+                Ok(new_cfg) => {
+                    self.apply_reloaded_config(new_cfg);
+                    "ok: config reloaded".to_string()
+                }
+                Err(err) => format!("error: {err}"),
+            },
             IpcCommand::Spawn(cmdline) => {
                 self.spawn_shell_command(&cmdline);
                 "ok: spawned".to_string()
@@ -1059,15 +1429,11 @@ impl HorizonState {
         let _ = req.reply_tx.send(reply);
     }
 
-    fn spawn_shell_command(&self, cmdline: &str) {
-        let mut parts = cmdline.split_whitespace();
-        let Some(prog) = parts.next() else {
-            return;
-        };
-        let args: Vec<&str> = parts.collect();
-        info!(wayland_display = %self.socket_name, cmd = %cmdline, "Spawning command");
+    /// Spawns a program directly with `WAYLAND_DISPLAY` pointing to this compositor's socket.
+    pub fn spawn_program(&self, prog: &str, args: &[String]) {
+        info!(wayland_display = %self.socket_name, prog = %prog, args = ?args, "Spawning program");
         let mut cmd = Command::new(prog);
-        cmd.args(&args)
+        cmd.args(args)
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .env_remove("LD_LIBRARY_PATH");
         if let Some(ref sock) = self.ipc_socket_path {
@@ -1078,6 +1444,78 @@ impl HorizonState {
             Err(err) => error!(error = %err, prog, "Failed to spawn command"),
         }
     }
+
+    /// Spawns a shell command via `sh -c` with `WAYLAND_DISPLAY` pointing to this compositor's socket.
+    pub fn spawn_sh(&self, script: &str) {
+        info!(wayland_display = %self.socket_name, script = %script, "Spawning shell command");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(script)
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .env_remove("LD_LIBRARY_PATH");
+        if let Some(ref sock) = self.ipc_socket_path {
+            cmd.env("HORIZON_IPC_SOCK", sock);
+        }
+        match cmd.spawn() {
+            Ok(child) => info!(pid = child.id(), "Spawned shell command"),
+            Err(err) => error!(error = %err, script, "Failed to spawn shell command"),
+        }
+    }
+
+    fn spawn_shell_command(&self, cmdline: &str) {
+        let mut parts = cmdline.split_whitespace();
+        let Some(prog) = parts.next() else {
+            return;
+        };
+        let args: Vec<String> = parts.map(str::to_string).collect();
+        self.spawn_program(prog, &args);
+    }
+
+    /// Restores the last wallpaper saved by `set-wallpaper` from `~/.cache/`.
+    pub fn restore_wallpaper(&self) {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let home = std::path::PathBuf::from(home);
+        let Some(wallpaper) = resolve_saved_wallpaper(&home) else {
+            debug!("No saved wallpaper found in ~/.cache");
+            return;
+        };
+
+        let local_script = home.join(".local/bin/set-wallpaper");
+        let script = if local_script.is_file() {
+            local_script.to_string_lossy().into_owned()
+        } else {
+            "set-wallpaper".to_string()
+        };
+
+        info!(wallpaper = %wallpaper, "Restoring saved wallpaper");
+        self.spawn_program(&script, &[wallpaper, "none".to_string()]);
+    }
+}
+
+fn resolve_saved_wallpaper(home: &std::path::Path) -> Option<String> {
+    let cache_dir = home.join(".cache");
+
+    // `set-wallpaper` stores the realpath of the active image or video in `current_wallpaper`.
+    let state_file = cache_dir.join("current_wallpaper");
+    if let Ok(contents) = std::fs::read_to_string(&state_file) {
+        let trimmed = contents.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    for link_name in ["current_wallpaper_link", "wallpaper_link"] {
+        let link_path = cache_dir.join(link_name);
+        if let Ok(target) = std::fs::canonicalize(&link_path) {
+            if target.is_file() {
+                return Some(target.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    None
 }
 
 impl BufferHandler for HorizonState {
@@ -1130,7 +1568,7 @@ impl CompositorHandler for HorizonState {
             let geo_size = self.windows[idx].window.geometry().size;
             if geo_size.w > 0 && geo_size.h > 0 {
                 let new_size = (geo_size.w, geo_size.h);
-                if self.windows[idx].canvas_size != new_size {
+                if self.mode == Mode::Canvas && self.windows[idx].canvas_size != new_size {
                     self.windows[idx].canvas_size = new_size;
                     self.windows[idx].current_rect.size =
                         (new_size.0 as f64, new_size.1 as f64).into();
@@ -1160,9 +1598,21 @@ impl XdgShellHandler for HorizonState {
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let prefer_no_csd = self.config.prefer_no_csd;
         let bounds = self.output_size;
+        let tiling_size = if self.mode == Mode::Tiling {
+            let gap = layout::CANVAS_GAP;
+            let top_inset = self.tiling_top_inset();
+            let tile_w = layout::default_tiling_width(bounds.0, gap);
+            let tile_h = (bounds.1 as f64 - top_inset - gap).round().max(100.0) as i32;
+            Some((tile_w, tile_h))
+        } else {
+            None
+        };
         surface.with_pending_state(|state| {
             state.states.set(xdg_toplevel::State::Activated);
             state.bounds = Some(bounds.into());
+            if let Some(size) = tiling_size {
+                state.size = Some(size.into());
+            }
             if prefer_no_csd {
                 state.decoration_mode = Some(DecorationMode::ServerSide);
             }
@@ -1179,6 +1629,9 @@ impl XdgShellHandler for HorizonState {
 
         self.windows.push(WindowState::new(window, pos, tile_index));
         self.focus_window_idx(Some(tile_index));
+        if self.mode == Mode::Tiling {
+            self.relayout_tiling(true);
+        }
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -1190,9 +1643,12 @@ impl XdgShellHandler for HorizonState {
             return;
         };
 
+        let removed_tile_idx = self.windows[idx].tile_index;
         self.windows.remove(idx);
-        for (i, win) in self.windows.iter_mut().enumerate() {
-            win.tile_index = i;
+        for win in &mut self.windows {
+            if win.tile_index > removed_tile_idx {
+                win.tile_index -= 1;
+            }
         }
 
         if let Some((drag_idx, _)) = self.dragging_window {
@@ -1206,6 +1662,7 @@ impl XdgShellHandler for HorizonState {
         if let Some((resize_idx, _, _)) = self.resizing_window {
             if resize_idx == idx {
                 self.resizing_window = None;
+                self.pending_resize_size = None;
             } else if resize_idx > idx {
                 self.resizing_window.as_mut().unwrap().0 = resize_idx - 1;
             }
@@ -1217,6 +1674,9 @@ impl XdgShellHandler for HorizonState {
             other => other,
         };
         self.focus_window_idx(next_focus);
+        if self.mode == Mode::Tiling {
+            self.relayout_tiling(true);
+        }
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -1555,6 +2015,9 @@ impl XwmHandler for HorizonState {
         ws.current_rect.size = (size.0 as f64, size.1 as f64).into();
         self.windows.push(ws);
         self.focus_window_idx(Some(tile_index));
+        if self.mode == Mode::Tiling {
+            self.relayout_tiling(true);
+        }
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -1585,12 +2048,18 @@ impl XwmHandler for HorizonState {
             return;
         };
 
+        let removed_tile_idx = self.windows[idx].tile_index;
         self.windows.remove(idx);
-        for (i, win) in self.windows.iter_mut().enumerate() {
-            win.tile_index = i;
+        for win in &mut self.windows {
+            if win.tile_index > removed_tile_idx {
+                win.tile_index -= 1;
+            }
         }
         let next = self.windows.iter().rposition(|w| !w.is_closing);
         self.focus_window_idx(next);
+        if self.mode == Mode::Tiling {
+            self.relayout_tiling(true);
+        }
     }
 
     fn destroyed_window(&mut self, xwm: XwmId, window: X11Surface) {
@@ -1912,8 +2381,8 @@ impl ShellReloader {
         &self,
         mode_label: &str,
         time: &str,
-        theme: &horizon_glass::M3Theme,
-    ) -> Option<Vec<horizon_glass::GlassPanel>> {
+        theme: &horizon_ui::M3Theme,
+    ) -> Option<Vec<horizon_ui::UiPanel>> {
         let lib = self.lib.as_ref()?;
         let theme_json = serde_json::to_vec(theme).ok()?;
         unsafe {
@@ -1938,7 +2407,7 @@ impl ShellReloader {
                 return None;
             }
             let bytes = std::slice::from_raw_parts(out_ptr, out_len);
-            let parsed = serde_json::from_slice::<Vec<horizon_glass::GlassPanel>>(bytes).ok();
+            let parsed = serde_json::from_slice::<Vec<horizon_ui::UiPanel>>(bytes).ok();
             free_fn(out_ptr, out_len);
             parsed
         }

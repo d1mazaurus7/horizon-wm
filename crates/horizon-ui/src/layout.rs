@@ -1,4 +1,4 @@
-use crate::node::{Anchor, GlassNode, GlassPanel};
+use crate::node::{Anchor, UiNode, UiPanel};
 
 /// Axis-aligned rectangle in logical screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,7 +58,7 @@ pub struct InteractiveRegion {
     pub rect: Rect,
 }
 
-/// Resolved screen-space layout for a single [`GlassPanel`].
+/// Resolved screen-space layout for a single [`UiPanel`].
 #[derive(Debug, Clone)]
 pub struct PanelLayout {
     pub panel_rect: Rect,
@@ -68,9 +68,9 @@ pub struct PanelLayout {
     pub interactive: Vec<InteractiveRegion>,
 }
 
-/// Computes the screen-space [`PanelLayout`] for a [`GlassPanel`].
+/// Computes the screen-space [`PanelLayout`] for a [`UiPanel`].
 pub fn compute_panel_layout(
-    panel: &GlassPanel,
+    panel: &UiPanel,
     screen_size: (i32, i32),
     measure_text: &dyn Fn(&str, f32) -> (f32, f32),
 ) -> PanelLayout {
@@ -135,20 +135,20 @@ pub fn compute_panel_layout(
     }
 }
 
-fn measure_node(node: &GlassNode, measure_text: &dyn Fn(&str, f32) -> (f32, f32)) -> (f32, f32) {
+fn measure_node(node: &UiNode, measure_text: &dyn Fn(&str, f32) -> (f32, f32)) -> (f32, f32) {
     match node {
-        GlassNode::Text {
+        UiNode::Text {
             content, font_size, ..
         } => measure_text(content, *font_size),
-        GlassNode::Icon { size, .. } => (*size, *size),
-        GlassNode::Spacer => (0.0, 0.0),
-        GlassNode::Row {
+        UiNode::Icon { size, .. } => (*size, *size),
+        UiNode::Spacer => (0.0, 0.0),
+        UiNode::Row {
             padding_x,
             padding_y,
             gap,
             children,
         }
-        | GlassNode::Card {
+        | UiNode::Card {
             padding_x,
             padding_y,
             gap,
@@ -167,7 +167,7 @@ fn measure_node(node: &GlassNode, measure_text: &dyn Fn(&str, f32) -> (f32, f32)
             }
             (total_w + padding_x * 2.0, max_h + padding_y * 2.0)
         }
-        GlassNode::Column {
+        UiNode::Column {
             padding_x,
             padding_y,
             gap,
@@ -189,7 +189,7 @@ fn measure_node(node: &GlassNode, measure_text: &dyn Fn(&str, f32) -> (f32, f32)
 }
 
 fn layout_node(
-    node: &GlassNode,
+    node: &UiNode,
     bounds: Rect,
     measure_text: &dyn Fn(&str, f32) -> (f32, f32),
     cards: &mut Vec<CardDraw>,
@@ -198,8 +198,8 @@ fn layout_node(
     interactive: &mut Vec<InteractiveRegion>,
 ) {
     match node {
-        GlassNode::Spacer => {}
-        GlassNode::Icon {
+        UiNode::Spacer => {}
+        UiNode::Icon {
             size,
             rgba,
             rgba_size,
@@ -218,7 +218,7 @@ fn layout_node(
                 fallback_color: *fallback_color,
             });
         }
-        GlassNode::Text {
+        UiNode::Text {
             content,
             font_size,
             color,
@@ -249,7 +249,7 @@ fn layout_node(
                 color: *color,
             });
         }
-        GlassNode::Card {
+        UiNode::Card {
             padding_x,
             padding_y,
             gap,
@@ -287,7 +287,7 @@ fn layout_node(
                 interactive,
             );
         }
-        GlassNode::Row {
+        UiNode::Row {
             padding_x,
             padding_y,
             gap,
@@ -306,7 +306,7 @@ fn layout_node(
                 interactive,
             );
         }
-        GlassNode::Column {
+        UiNode::Column {
             padding_x,
             padding_y,
             gap,
@@ -322,7 +322,7 @@ fn layout_node(
             let mut child_sizes = Vec::with_capacity(children.len());
 
             for ch in children {
-                if matches!(ch, GlassNode::Spacer) {
+                if matches!(ch, UiNode::Spacer) {
                     spacer_count += 1;
                     child_sizes.push((0.0, 0.0));
                 } else {
@@ -344,7 +344,7 @@ fn layout_node(
 
             let mut cursor_y = inner_y;
             for (i, ch) in children.iter().enumerate() {
-                let ch_h = if matches!(ch, GlassNode::Spacer) {
+                let ch_h = if matches!(ch, UiNode::Spacer) {
                     spacer_h
                 } else {
                     child_sizes[i].1
@@ -375,7 +375,7 @@ fn layout_row_children(
     padding_x: f32,
     padding_y: f32,
     gap: f32,
-    children: &[GlassNode],
+    children: &[UiNode],
     measure_text: &dyn Fn(&str, f32) -> (f32, f32),
     cards: &mut Vec<CardDraw>,
     icons: &mut Vec<IconDraw>,
@@ -392,7 +392,7 @@ fn layout_row_children(
     let mut child_sizes = Vec::with_capacity(children.len());
 
     for ch in children {
-        if matches!(ch, GlassNode::Spacer) {
+        if matches!(ch, UiNode::Spacer) {
             spacer_count += 1;
             child_sizes.push((0.0, 0.0));
         } else {
@@ -414,9 +414,9 @@ fn layout_row_children(
 
     let mut cursor_x = inner_x;
     for (i, ch) in children.iter().enumerate() {
-        let cw = if matches!(ch, GlassNode::Spacer) {
+        let cw = if matches!(ch, UiNode::Spacer) {
             spacer_w
-        } else if children.len() == 1 && matches!(ch, GlassNode::Column { .. }) {
+        } else if children.len() == 1 && matches!(ch, UiNode::Column { .. }) {
             inner_w
         } else {
             child_sizes[i].0

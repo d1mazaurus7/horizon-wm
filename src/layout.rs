@@ -34,7 +34,9 @@ pub struct WindowState {
     pub canvas_size: (i32, i32),
     pub tile_index: usize,
     pub tile_width: i32,
+    pub tiling_rect: Rectangle<f64, Logical>,
     pub current_rect: Rectangle<f64, Logical>,
+    pub anim_start_rect: Rectangle<f64, Logical>,
     pub is_fullscreen: bool,
     pub saved_canvas_pos: (f64, f64),
     pub saved_canvas_size: (i32, i32),
@@ -49,16 +51,19 @@ pub struct WindowState {
 impl WindowState {
     pub fn new(window: Window, canvas_pos: (f64, f64), tile_index: usize) -> Self {
         let size = DEFAULT_WINDOW_SIZE;
+        let initial_rect = Rectangle::new(
+            canvas_pos.into(),
+            (size.0 as f64, size.1 as f64).into(),
+        );
         Self {
             window,
             canvas_pos,
             canvas_size: size,
             tile_index,
-            tile_width: size.0,
-            current_rect: Rectangle::new(
-                canvas_pos.into(),
-                (size.0 as f64, size.1 as f64).into(),
-            ),
+            tile_width: 0,
+            tiling_rect: initial_rect,
+            current_rect: initial_rect,
+            anim_start_rect: initial_rect,
             is_fullscreen: false,
             saved_canvas_pos: canvas_pos,
             saved_canvas_size: size,
@@ -69,6 +74,52 @@ impl WindowState {
             close_sent: false,
             border_cache: None,
         }
+    }
+}
+
+/// Default column width in Tiling mode (half of the available screen width so 2 windows fit side by side).
+pub fn default_tiling_width(output_w: i32, gap: f64) -> i32 {
+    ((output_w as f64 - 3.0 * gap) / 2.0)
+        .floor()
+        .max(100.0) as i32
+}
+
+/// Computes Niri-style horizontal strip rectangles for all manageable windows in `tile_index` order.
+pub fn compute_tiling_rects(
+    windows: &mut [WindowState],
+    output_size: (i32, i32),
+    top_inset: f64,
+) {
+    let gap = CANVAS_GAP;
+    let default_w = default_tiling_width(output_size.0, gap) as f64;
+    let tile_h = (output_size.1 as f64 - top_inset - gap)
+        .round()
+        .max(100.0);
+
+    let mut order: Vec<(usize, usize)> = windows
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            !w.is_closing
+                && !w
+                    .window
+                    .x11_surface()
+                    .is_some_and(|x| x.is_override_redirect())
+        })
+        .map(|(idx, w)| (w.tile_index, idx))
+        .collect();
+    order.sort_by_key(|&(tile_idx, idx)| (tile_idx, idx));
+
+    let mut x = gap;
+    for (_, idx) in order {
+        let win = &mut windows[idx];
+        let w = if win.tile_width > 0 {
+            win.tile_width as f64
+        } else {
+            default_w
+        };
+        win.tiling_rect = Rectangle::new((x, top_inset).into(), (w, tile_h).into());
+        x += w + gap;
     }
 }
 
@@ -244,4 +295,17 @@ pub fn overlaps_any(
         }
         rects_overlap(pos, size, win.canvas_pos, win.canvas_size, CANVAS_GAP)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_tiling_width_splits_screen_in_two() {
+        let w = default_tiling_width(1280, CANVAS_GAP);
+        // Two windows + 3 gaps (left, middle, right) == 1280
+        assert_eq!(w, 604);
+        assert_eq!(w * 2 + (3.0 * CANVAS_GAP) as i32, 1280);
+    }
 }

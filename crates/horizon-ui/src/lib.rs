@@ -6,8 +6,8 @@ pub mod theme;
 
 pub use input::{hit_test, HitResult};
 pub use layout::{compute_panel_layout, PanelLayout, Rect};
-pub use node::{Anchor, GlassNode, GlassPanel};
-pub use renderer::{GlassRenderer, RenderedGlassPanel};
+pub use node::{Anchor, UiNode, UiPanel};
+pub use renderer::{RenderedUiPanel, UiRenderer};
 pub use theme::M3Theme;
 
 use std::time::{Instant, SystemTime};
@@ -15,22 +15,22 @@ use std::time::{Instant, SystemTime};
 use smithay::backend::renderer::gles::GlesRenderer;
 
 /// Runtime coordinator for Material Design 3 panels, `matugen` theming, layout, hit-testing, and GLES rendering.
-pub struct GlassRuntime {
-    panels: Vec<GlassPanel>,
+pub struct UiRuntime {
+    panels: Vec<UiPanel>,
     layouts: Vec<(String, PanelLayout)>,
-    renderer: GlassRenderer,
+    renderer: UiRenderer,
     theme: M3Theme,
     theme_last_check: Instant,
     theme_mtime: Option<SystemTime>,
 }
 
-impl Default for GlassRuntime {
+impl Default for UiRuntime {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl GlassRuntime {
+impl UiRuntime {
     pub fn new() -> Self {
         let theme = M3Theme::load_default();
         let theme_mtime = M3Theme::default_path()
@@ -39,7 +39,7 @@ impl GlassRuntime {
         Self {
             panels: Vec::new(),
             layouts: Vec::new(),
-            renderer: GlassRenderer::new(),
+            renderer: UiRenderer::new(),
             theme,
             theme_last_check: Instant::now(),
             theme_mtime,
@@ -93,7 +93,7 @@ impl GlassRuntime {
     }
 
     /// Replaces the active panel list and recomputes screen-space layouts.
-    pub fn set_panels(&mut self, panels: Vec<GlassPanel>, screen_size: (i32, i32)) {
+    pub fn set_panels(&mut self, panels: Vec<UiPanel>, screen_size: (i32, i32)) {
         self.panels = panels;
         self.recompute_layouts(screen_size);
     }
@@ -128,7 +128,7 @@ impl GlassRuntime {
         &mut self,
         renderer: &mut GlesRenderer,
         screen_size: (i32, i32),
-    ) -> Vec<RenderedGlassPanel> {
+    ) -> Vec<RenderedUiPanel> {
         let mut pairs = Vec::new();
         for panel in &self.panels {
             if !panel.visible {

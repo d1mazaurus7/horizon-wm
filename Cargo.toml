@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/horizon-glass", "crates/horizon-shell"]
+members = [".", "crates/horizon-ui", "crates/horizon-shell"]
 resolver = "2"
 
 [package]
@@ -8,7 +8,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-horizon-glass = { path = "crates/horizon-glass" }
+horizon-ui = { path = "crates/horizon-ui" }
 libloading = "0.8"
 serde_json = "1.0"
 smithay = { version = "=0.7.1", default-features = false, features = [

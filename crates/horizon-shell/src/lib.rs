@@ -1,23 +1,23 @@
 use std::slice;
 
-use horizon_glass::{Anchor, GlassNode, GlassPanel, M3Theme};
+use horizon_ui::{Anchor, UiNode, UiPanel, M3Theme};
 
 /// Builds the Material Design 3 floating pill `top-bar` panel.
-pub fn build_top_bar(mode_label: &str, time: &str, theme: &M3Theme) -> GlassPanel {
+pub fn build_top_bar(mode_label: &str, time: &str, theme: &M3Theme) -> UiPanel {
     let bar_height = 40.0;
-    let mode_pill = GlassNode::card()
+    let mode_pill = UiNode::card()
         .padding_x(12.0)
         .padding_y(4.0)
         .corner_radius(14.0)
         .bg_color(theme.primary_container)
         .border_color([0, 0, 0, 0])
         .child(
-            GlassNode::text(mode_label)
+            UiNode::text(mode_label)
                 .font_size(13.0)
                 .color(theme.on_primary_container),
         );
 
-    GlassPanel::new("top-bar")
+    UiPanel::new("top-bar")
         .anchor(Anchor::Top)
         .margin(12.0)
         .height(bar_height)
@@ -27,14 +27,14 @@ pub fn build_top_bar(mode_label: &str, time: &str, theme: &M3Theme) -> GlassPane
         .border_width(1.0)
         .shadow(0.28, 14.0, [0.0, 4.0])
         .child(
-            GlassNode::row()
+            UiNode::row()
                 .padding_x(16.0)
                 .padding_y(6.0)
                 .gap(12.0)
                 .child(mode_pill)
-                .child(GlassNode::spacer())
+                .child(UiNode::spacer())
                 .child(
-                    GlassNode::text(time)
+                    UiNode::text(time)
                         .font_size(14.0)
                         .color(theme.on_surface),
                 ),
@@ -42,7 +42,7 @@ pub fn build_top_bar(mode_label: &str, time: &str, theme: &M3Theme) -> GlassPane
 }
 
 /// Declarative shell layout — edit this and run `cargo build -p horizon-shell` to hot-reload.
-pub fn build_panels(mode_label: &str, time: &str, theme: &M3Theme) -> Vec<GlassPanel> {
+pub fn build_panels(mode_label: &str, time: &str, theme: &M3Theme) -> Vec<UiPanel> {
     vec![build_top_bar(mode_label, time, theme)]
 }
 

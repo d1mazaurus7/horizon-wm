@@ -146,6 +146,8 @@ pub fn run_tty(
             }
         })?;
 
+    state.restore_wallpaper();
+
     info!(
         "Horizon-WM started (TTY DRM backend); Super+Q: foot, Super+C: close, Ctrl+Alt+F1..F12: switch VT, Super+Escape: exit"
     );

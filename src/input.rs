@@ -5,7 +5,7 @@ use smithay::{
         PointerMotionEvent,
     },
     input::{
-        keyboard::{xkb, keysyms, FilterResult, Keysym},
+        keyboard::{xkb, keysyms, FilterResult},
         pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
     },
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
@@ -18,37 +18,25 @@ use smithay::{
 use tracing::{debug, info};
 
 use crate::{
-    config::ParsedKeybind,
+    config::BindAction,
     layout::{self, Mode},
     state::HorizonState,
 };
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
-const KEYBOARD_PAN_STEP: f64 = 120.0;
 const ZOOM_STEP: f64 = 1.1;
 
 /// Actions triggered by compositor keybindings.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum KeyAction {
-    SpawnTerminal,
-    SpawnLauncher,
-    CloseActiveWindow,
-    ToggleFullscreen,
-    PanCamera(f64, f64),
-    Zoom(f64),
-    ZoomReset,
-    VolumeUp,
-    VolumeDown,
-    VolumeMute,
+    Bind(BindAction),
     SwitchVt(i32),
-    Quit,
     LauncherClose,
     LauncherConfirm,
     LauncherMove(isize),
     LauncherBackspace,
     LauncherChar(char),
-    ScreenshotStart,
     ScreenshotConfirm,
     ScreenshotCancel,
     ScreenshotConsume,
@@ -102,13 +90,6 @@ fn handle_keyboard<I: InputBackend>(state: &mut HorizonState, event: I::Keyboard
                 .raw_latin_sym_or_raw_current_sym()
                 .unwrap_or(modified);
             let super_key = state.config.super_key;
-            let kb = &state.config.keybinds;
-
-            let matches = |spec: &str| {
-                ParsedKeybind::parse(spec)
-                    .map(|p| p.matches(modifiers, keysym, super_key))
-                    .unwrap_or(false)
-            };
 
             if state.screenshot.active {
                 return match raw {
@@ -118,8 +99,34 @@ fn handle_keyboard<I: InputBackend>(state: &mut HorizonState, event: I::Keyboard
                 };
             }
 
-            if matches(&kb.spawn_launcher) {
-                return FilterResult::Intercept(KeyAction::SpawnLauncher);
+            let mode_binds = match mode {
+                Mode::Tiling => &state.config.tiling.compiled_binds,
+                Mode::Canvas => &state.config.canvas.compiled_binds,
+            };
+            let action_allowed = |action: &BindAction| match action {
+                BindAction::PanCamera(_, _) | BindAction::Zoom(_) | BindAction::ZoomReset => {
+                    mode == Mode::Canvas
+                }
+                BindAction::FocusLeft | BindAction::FocusRight => mode == Mode::Tiling,
+                _ => true,
+            };
+            let matching_bind = mode_binds
+                .iter()
+                .find(|bind| {
+                    bind.keybind.matches(modifiers, keysym, super_key)
+                        && action_allowed(&bind.action)
+                })
+                .or_else(|| {
+                    state.config.compiled_binds.iter().find(|bind| {
+                        bind.keybind.matches(modifiers, keysym, super_key)
+                            && action_allowed(&bind.action)
+                    })
+                });
+
+            if let Some(bind) = matching_bind {
+                if matches!(bind.action, BindAction::SpawnLauncher) {
+                    return FilterResult::Intercept(KeyAction::Bind(BindAction::SpawnLauncher));
+                }
             }
 
             if state.launcher.is_open {
@@ -149,47 +156,8 @@ fn handle_keyboard<I: InputBackend>(state: &mut HorizonState, event: I::Keyboard
                 };
             }
 
-            if matches(&kb.spawn_terminal) {
-                FilterResult::Intercept(KeyAction::SpawnTerminal)
-            } else if matches(&kb.close_window) {
-                FilterResult::Intercept(KeyAction::CloseActiveWindow)
-            } else if matches(&kb.toggle_fullscreen) {
-                FilterResult::Intercept(KeyAction::ToggleFullscreen)
-            } else if matches(&kb.screenshot)
-                || raw == keysyms::KEY_Print
-                || raw == keysyms::KEY_Sys_Req
-            {
-                FilterResult::Intercept(KeyAction::ScreenshotStart)
-            } else if matches(&kb.quit) {
-                FilterResult::Intercept(KeyAction::Quit)
-            } else if matches(&kb.volume_up)
-                || raw == keysyms::KEY_XF86AudioRaiseVolume
-            {
-                FilterResult::Intercept(KeyAction::VolumeUp)
-            } else if matches(&kb.volume_down)
-                || raw == keysyms::KEY_XF86AudioLowerVolume
-            {
-                FilterResult::Intercept(KeyAction::VolumeDown)
-            } else if matches(&kb.volume_mute) || raw == keysyms::KEY_XF86AudioMute {
-                FilterResult::Intercept(KeyAction::VolumeMute)
-            } else if mode == Mode::Canvas && matches(&kb.zoom_in) {
-                FilterResult::Intercept(KeyAction::Zoom(ZOOM_STEP))
-            } else if mode == Mode::Canvas && matches(&kb.zoom_out) {
-                FilterResult::Intercept(KeyAction::Zoom(1.0 / ZOOM_STEP))
-            } else if mode == Mode::Canvas && matches(&kb.zoom_reset) {
-                FilterResult::Intercept(KeyAction::ZoomReset)
-            } else if mode == Mode::Canvas && super_key.is_pressed(modifiers) {
-                if keysym == Keysym::from(keysyms::KEY_Left) {
-                    FilterResult::Intercept(KeyAction::PanCamera(-KEYBOARD_PAN_STEP, 0.0))
-                } else if keysym == Keysym::from(keysyms::KEY_Right) {
-                    FilterResult::Intercept(KeyAction::PanCamera(KEYBOARD_PAN_STEP, 0.0))
-                } else if keysym == Keysym::from(keysyms::KEY_Up) {
-                    FilterResult::Intercept(KeyAction::PanCamera(0.0, -KEYBOARD_PAN_STEP))
-                } else if keysym == Keysym::from(keysyms::KEY_Down) {
-                    FilterResult::Intercept(KeyAction::PanCamera(0.0, KEYBOARD_PAN_STEP))
-                } else {
-                    FilterResult::Forward
-                }
+            if let Some(bind) = matching_bind {
+                FilterResult::Intercept(KeyAction::Bind(bind.action.clone()))
             } else {
                 FilterResult::Forward
             }
@@ -199,34 +167,50 @@ fn handle_keyboard<I: InputBackend>(state: &mut HorizonState, event: I::Keyboard
     if let Some(action) = action {
         debug!(?action, "Executed compositor keybinding");
         match action {
-            KeyAction::SpawnTerminal => state.spawn_terminal(),
-            KeyAction::SpawnLauncher => state.spawn_launcher(),
-            KeyAction::CloseActiveWindow => state.close_active_window(),
-            KeyAction::ToggleFullscreen => state.toggle_fullscreen(),
-            KeyAction::PanCamera(dx, dy) => {
-                state.camera_target = None;
-                state.camera_offset.0 += (dx * 0.4) / state.zoom;
-                state.camera_offset.1 += (dy * 0.4) / state.zoom;
-                state.camera_velocity.0 += (dx * 6.5) / state.zoom;
-                state.camera_velocity.1 += (dy * 6.5) / state.zoom;
-            }
-            KeyAction::Zoom(factor) => {
-                state.apply_zoom(factor, state.pointer_location);
-            }
-            KeyAction::ZoomReset => {
-                state.reset_zoom(state.pointer_location);
-            }
-            KeyAction::VolumeUp => {
-                let step = state.config.keybinds.volume_step.max(1);
-                state.adjust_volume(step);
-            }
-            KeyAction::VolumeDown => {
-                let step = state.config.keybinds.volume_step.max(1);
-                state.adjust_volume(-step);
-            }
-            KeyAction::VolumeMute => state.toggle_mute(),
+            KeyAction::Bind(bind_action) => match bind_action {
+                BindAction::Spawn { program, args } => state.spawn_program(&program, &args),
+                BindAction::SpawnSh(script) => state.spawn_sh(&script),
+                BindAction::SpawnTerminal => state.spawn_terminal(),
+                BindAction::SpawnLauncher => state.spawn_launcher(),
+                BindAction::CloseWindow => state.close_active_window(),
+                BindAction::ToggleFullscreen => state.toggle_fullscreen(),
+                BindAction::PanCamera(dx, dy) => {
+                    state.camera_target = None;
+                    state.camera_offset.0 += (dx * 0.4) / state.zoom;
+                    state.camera_offset.1 += (dy * 0.4) / state.zoom;
+                    state.camera_velocity.0 += (dx * 6.5) / state.zoom;
+                    state.camera_velocity.1 += (dy * 6.5) / state.zoom;
+                }
+                BindAction::FocusLeft => state.focus_tiling_neighbor(-1),
+                BindAction::FocusRight => state.focus_tiling_neighbor(1),
+                BindAction::Zoom(factor) => {
+                    state.apply_zoom(factor, state.pointer_location);
+                }
+                BindAction::ZoomReset => {
+                    state.reset_zoom(state.pointer_location);
+                }
+                BindAction::VolumeUp => {
+                    let step = state.config.keybinds.volume_step.max(1);
+                    state.adjust_volume(step);
+                }
+                BindAction::VolumeDown => {
+                    let step = state.config.keybinds.volume_step.max(1);
+                    state.adjust_volume(-step);
+                }
+                BindAction::VolumeMute => state.toggle_mute(),
+                BindAction::Screenshot => {
+                    if state.launcher.is_open {
+                        state.launcher.close();
+                    }
+                    state.screenshot.open();
+                }
+                BindAction::ModeTiling => state.set_mode(Mode::Tiling),
+                BindAction::ModeCanvas => state.set_mode(Mode::Canvas),
+                BindAction::ModeToggle => state.toggle_mode(),
+                BindAction::Quit => state.running = false,
+                BindAction::None => {}
+            },
             KeyAction::SwitchVt(vt) => state.pending_vt_switch = Some(vt),
-            KeyAction::Quit => state.running = false,
             KeyAction::LauncherClose => state.launcher.close(),
             KeyAction::LauncherConfirm => {
                 if let Some((exec, terminal)) =
@@ -244,12 +228,6 @@ fn handle_keyboard<I: InputBackend>(state: &mut HorizonState, event: I::Keyboard
             }
             KeyAction::LauncherBackspace => state.launcher.pop_char(),
             KeyAction::LauncherChar(ch) => state.launcher.push_char(ch),
-            KeyAction::ScreenshotStart => {
-                if state.launcher.is_open {
-                    state.launcher.close();
-                }
-                state.screenshot.open();
-            }
             KeyAction::ScreenshotConfirm => {
                 let _ = state.screenshot.confirm_capture();
             }
@@ -438,31 +416,13 @@ fn on_pointer_moved(state: &mut HorizonState, delta: (f64, f64), time: u32) {
             let new_w = (start_size.0 + dw).max(200);
             let new_h = (start_size.1 + dh).max(120);
             state.windows[idx].user_placed = true;
-            if (new_w, new_h) != state.last_resize_size
-                && state.last_resize_configure.elapsed().as_millis() >= 16
-            {
-                state.last_resize_size = (new_w, new_h);
-                state.last_resize_configure = std::time::Instant::now();
-                if let Some(toplevel) = state.windows[idx].window.toplevel() {
-                    toplevel.with_pending_state(|s| {
-                        s.states.set(xdg_toplevel::State::Resizing);
-                        s.size = Some((new_w, new_h).into());
-                    });
-                    toplevel.send_configure();
-                } else if let Some(x11) = state.windows[idx].window.x11_surface() {
-                    let pos = state.windows[idx].canvas_pos;
-                    let _ = x11.configure(smithay::utils::Rectangle::new(
-                        (pos.0.round() as i32, pos.1.round() as i32).into(),
-                        (new_w, new_h).into(),
-                    ));
-                }
-            }
+            state.pending_resize_size = Some((idx, (new_w, new_h)));
             return;
         }
     }
 
     if state.launcher.is_open {
-        if let Some(hit) = state.glass_runtime.hit_test(state.pointer_location) {
+        if let Some(hit) = state.ui_runtime.hit_test(state.pointer_location) {
             if hit.panel_id == "launcher" {
                 if let Some(wid) = hit.widget_id {
                     if let Some(idx_str) = wid.strip_prefix("app:") {
@@ -564,15 +524,22 @@ fn handle_pointer_button<I: InputBackend>(
                         state.camera_offset,
                         state.zoom,
                     );
-                    let start_size = state.windows[raised].canvas_size;
+                    let start_size = if state.mode == Mode::Tiling {
+                        (
+                            state.windows[raised].tiling_rect.size.w.round().max(1.0) as i32,
+                            state.windows[raised].tiling_rect.size.h.round().max(1.0) as i32,
+                        )
+                    } else {
+                        state.windows[raised].canvas_size
+                    };
                     state.last_resize_size = start_size;
-                    state.last_resize_configure = std::time::Instant::now();
+                    state.pending_resize_size = None;
                     state.resizing_window = Some((raised, world, start_size));
                     return;
                 }
             }
             ButtonState::Pressed => {
-                if let Some(hit) = state.glass_runtime.hit_test(state.pointer_location) {
+                if let Some(hit) = state.ui_runtime.hit_test(state.pointer_location) {
                     if hit.panel_id == "launcher" {
                         if let Some(wid) = hit.widget_id {
                             if let Some(idx_str) = wid.strip_prefix("app:") {
@@ -644,6 +611,7 @@ fn handle_pointer_button<I: InputBackend>(
                 }
             }
             ButtonState::Released => {
+                state.pending_resize_size = None;
                 if let Some((idx, start_world, start_size)) = state.resizing_window.take() {
                     let world = layout::screen_to_world(
                         state.pointer_location,
@@ -708,7 +676,7 @@ fn handle_pointer_button<I: InputBackend>(
     }
 
     if state.launcher.is_open {
-        if let Some(hit) = state.glass_runtime.hit_test(state.pointer_location) {
+        if let Some(hit) = state.ui_runtime.hit_test(state.pointer_location) {
             if hit.panel_id == "launcher" {
                 if let Some(wid) = hit.widget_id {
                     if let Some(idx_str) = wid.strip_prefix("app:") {
@@ -782,7 +750,7 @@ fn handle_pointer_axis<I: InputBackend>(
     }
 
     if state.launcher.is_open {
-        if let Some(hit) = state.glass_runtime.hit_test(state.pointer_location) {
+        if let Some(hit) = state.ui_runtime.hit_test(state.pointer_location) {
             if hit.panel_id == "launcher" {
                 if let Some(wid) = hit.widget_id {
                     if let Some(idx_str) = wid.strip_prefix("app:") {
