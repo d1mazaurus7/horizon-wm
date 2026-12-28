@@ -1,0 +1,133 @@
+use std::{
+    env, fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixListener,
+    path::PathBuf,
+    sync::mpsc,
+};
+
+use calloop::channel as calloop_channel;
+use tracing::{error, info, warn};
+
+/// Commands accepted over the Horizon-WM Unix socket IPC.
+#[derive(Debug, Clone)]
+pub enum IpcCommand {
+    LauncherToggle,
+    LauncherOpen,
+    LauncherClose,
+    ModeTiling,
+    ModeCanvas,
+    ModeToggle,
+    Spawn(String),
+    Ping,
+}
+
+pub struct IpcRequest {
+    pub command: IpcCommand,
+    pub reply_tx: mpsc::Sender<String>,
+}
+
+/// Returns the default IPC socket path (`$XDG_RUNTIME_DIR/horizon-ipc.sock` or `/tmp/horizon-ipc.sock`).
+pub fn socket_path() -> PathBuf {
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR") {
+        PathBuf::from(dir).join("horizon-ipc.sock")
+    } else {
+        PathBuf::from("/tmp/horizon-ipc.sock")
+    }
+}
+
+/// Starts the Unix socket IPC listener thread and returns a `calloop` channel receiver.
+pub fn start_ipc_server() -> Option<(PathBuf, calloop_channel::Channel<IpcRequest>)> {
+    let path = socket_path();
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(err) => {
+            error!(path = %path.display(), error = %err, "Failed to bind IPC Unix socket");
+            return None;
+        }
+    };
+
+    info!(path = %path.display(), "Horizon-WM IPC socket listening");
+    let (tx, rx) = calloop_channel::channel::<IpcRequest>();
+
+    std::thread::Builder::new()
+        .name("horizon-ipc".into())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(error = %err, "IPC accept error");
+                        continue;
+                    }
+                };
+
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                });
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+
+                let response = match parse_command(&line) {
+                    Some(cmd) => {
+                        let (reply_tx, reply_rx) = mpsc::channel();
+                        if tx
+                            .send(IpcRequest {
+                                command: cmd,
+                                reply_tx,
+                            })
+                            .is_err()
+                        {
+                            "error: compositor shutting down".to_string()
+                        } else {
+                            reply_rx
+                                .recv_timeout(std::time::Duration::from_secs(2))
+                                .unwrap_or_else(|_| "error: timeout".to_string())
+                        }
+                    }
+                    None => format!("error: unknown command '{}'", line.trim()),
+                };
+
+                let _ = writeln!(stream, "{response}");
+            }
+        })
+        .ok();
+
+    Some((path, rx))
+}
+
+fn parse_command(raw: &str) -> Option<IpcCommand> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let head = parts.next()?.to_ascii_lowercase();
+    let rest = parts.next().unwrap_or("").trim();
+
+    match head.as_str() {
+        "ping" => Some(IpcCommand::Ping),
+        "launcher" => match rest.to_ascii_lowercase().as_str() {
+            "" | "toggle" => Some(IpcCommand::LauncherToggle),
+            "open" | "show" => Some(IpcCommand::LauncherOpen),
+            "close" | "hide" => Some(IpcCommand::LauncherClose),
+            _ => None,
+        },
+        "mode" => match rest.to_ascii_lowercase().as_str() {
+            "tiling" => Some(IpcCommand::ModeTiling),
+            "canvas" => Some(IpcCommand::ModeCanvas),
+            "toggle" => Some(IpcCommand::ModeToggle),
+            _ => None,
+        },
+        "spawn" if !rest.is_empty() => Some(IpcCommand::Spawn(rest.to_string())),
+        _ => None,
+    }
+}
