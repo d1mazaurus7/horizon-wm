@@ -3,6 +3,8 @@
 
 # horizon-wm is a hybrid wayland compositor written entirely in Rust using smithay.
 
+**[Install](docs/EN/INSTALL.md)** • **[Установка](docs/RU/INSTALL.md)**
+
 ## features
 - ability to switch between tiling mode and infinite canvas mode
 - out-of-the-box screenshots

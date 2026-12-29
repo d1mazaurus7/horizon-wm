@@ -23,8 +23,10 @@ fn main() -> ExitCode {
             "Usage: horizon-ctl <command>\n\
              Commands:\n  \
                launcher [toggle|open|close]\n  \
+               wallpapers | spawn-wallpapers [toggle|open|close]\n  \
                mode [tiling|canvas|toggle]\n  \
                change-mode-tiling | change-mode-canvas | change-mode-toggle\n  \
+               overview | spawn-overview [toggle|open|close|3d|2d]\n  \
                reload-config\n  \
                spawn <cmd>\n  \
                ping"

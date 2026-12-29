@@ -113,6 +113,22 @@ impl UiPanel {
         self.visible = visible;
         self
     }
+
+    /// Attaches decoded RGBA pixels to any [`UiNode::ImageCard`] matching `target_id`.
+    pub fn inject_image_rgba(&mut self, target_id: &str, pixels: Vec<u8>, w: u32, h: u32) {
+        if let Some(ref mut child) = self.child {
+            child.inject_image_rgba(target_id, &pixels, w, h);
+        }
+    }
+}
+
+/// Optional sliding selection highlight drawn behind children of a [`UiNode::ScrollArea`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrollHighlight {
+    pub y: f32,
+    pub h: f32,
+    pub corner_radius: f32,
+    pub bg_color: [u8; 4],
 }
 
 /// Declarative UI node inside a [`UiPanel`].
@@ -128,6 +144,15 @@ pub enum UiNode {
         padding_x: f32,
         padding_y: f32,
         gap: f32,
+        children: Vec<UiNode>,
+    },
+    ScrollArea {
+        padding_x: f32,
+        padding_y: f32,
+        gap: f32,
+        scroll_y: f32,
+        viewport_height: f32,
+        highlight: Option<ScrollHighlight>,
         children: Vec<UiNode>,
     },
     Text {
@@ -153,6 +178,21 @@ pub enum UiNode {
         interactive_id: Option<String>,
         children: Vec<UiNode>,
     },
+    ImageCard {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner_radius: f32,
+        border_width: f32,
+        bg_color: [u8; 4],
+        border_color: [u8; 4],
+        opacity: f32,
+        dim: f32,
+        rgba: Option<Vec<u8>>,
+        rgba_size: (u32, u32),
+        interactive_id: Option<String>,
+    },
     Spacer,
 }
 
@@ -175,6 +215,38 @@ impl UiNode {
             gap: 0.0,
             children: Vec::new(),
         }
+    }
+
+    /// Clipped, vertically scrollable container node with an optional sliding selection highlight.
+    pub fn scroll_area(viewport_height: f32) -> Self {
+        Self::ScrollArea {
+            padding_x: 0.0,
+            padding_y: 0.0,
+            gap: 0.0,
+            scroll_y: 0.0,
+            viewport_height: viewport_height.max(0.0),
+            highlight: None,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn scroll_y(mut self, offset: f32) -> Self {
+        if let Self::ScrollArea { scroll_y, .. } = &mut self {
+            *scroll_y = offset;
+        }
+        self
+    }
+
+    pub fn highlight(mut self, y: f32, h: f32, corner_radius: f32, bg_color: [u8; 4]) -> Self {
+        if let Self::ScrollArea { highlight, .. } = &mut self {
+            *highlight = Some(ScrollHighlight {
+                y,
+                h,
+                corner_radius,
+                bg_color,
+            });
+        }
+        self
     }
 
     /// Text label node.
@@ -217,34 +289,88 @@ impl UiNode {
         }
     }
 
+    /// Positioned rounded image card with configurable border width and corner radius.
+    pub fn image_card(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self::ImageCard {
+            x,
+            y,
+            w,
+            h,
+            corner_radius: 10.0,
+            border_width: 2.0,
+            bg_color: [30, 32, 42, 230],
+            border_color: [122, 162, 247, 255],
+            opacity: 1.0,
+            dim: 0.0,
+            rgba: None,
+            rgba_size: (0, 0),
+            interactive_id: None,
+        }
+    }
+
+    pub fn opacity(mut self, alpha: f32) -> Self {
+        if let Self::ImageCard { opacity, .. } = &mut self {
+            *opacity = alpha.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    pub fn dim(mut self, amount: f32) -> Self {
+        if let Self::ImageCard { dim, .. } = &mut self {
+            *dim = amount.clamp(0.0, 1.0);
+        }
+        self
+    }
+
     pub fn rgba_pixels(mut self, pixels: Vec<u8>, w: u32, h: u32) -> Self {
-        if let Self::Icon {
-            rgba, rgba_size, ..
-        } = &mut self
-        {
-            *rgba = Some(pixels);
-            *rgba_size = (w, h);
+        match &mut self {
+            Self::Icon {
+                rgba, rgba_size, ..
+            }
+            | Self::ImageCard {
+                rgba, rgba_size, ..
+            } => {
+                *rgba = Some(pixels);
+                *rgba_size = (w, h);
+            }
+            _ => {}
         }
         self
     }
 
     pub fn bg_color(mut self, color: [u8; 4]) -> Self {
-        if let Self::Card { bg_color, .. } = &mut self {
-            *bg_color = color;
+        match &mut self {
+            Self::Card { bg_color, .. } | Self::ImageCard { bg_color, .. } => {
+                *bg_color = color;
+            }
+            _ => {}
         }
         self
     }
 
     pub fn border_color(mut self, color: [u8; 4]) -> Self {
-        if let Self::Card { border_color, .. } = &mut self {
-            *border_color = color;
+        match &mut self {
+            Self::Card { border_color, .. } | Self::ImageCard { border_color, .. } => {
+                *border_color = color;
+            }
+            _ => {}
+        }
+        self
+    }
+
+    pub fn border_width(mut self, width: f32) -> Self {
+        if let Self::ImageCard { border_width, .. } = &mut self {
+            *border_width = width.max(0.0);
         }
         self
     }
 
     pub fn corner_radius(mut self, radius: f32) -> Self {
-        if let Self::Card { corner_radius, .. } = &mut self {
-            *corner_radius = radius;
+        match &mut self {
+            Self::Card { corner_radius, .. } | Self::ImageCard { corner_radius, .. } => {
+                *corner_radius = radius.max(0.0);
+            }
+            _ => {}
         }
         self
     }
@@ -253,6 +379,7 @@ impl UiNode {
         match &mut self {
             Self::Row { padding_x, .. }
             | Self::Column { padding_x, .. }
+            | Self::ScrollArea { padding_x, .. }
             | Self::Card { padding_x, .. } => *padding_x = px,
             _ => {}
         }
@@ -263,6 +390,7 @@ impl UiNode {
         match &mut self {
             Self::Row { padding_y, .. }
             | Self::Column { padding_y, .. }
+            | Self::ScrollArea { padding_y, .. }
             | Self::Card { padding_y, .. } => *padding_y = py,
             _ => {}
         }
@@ -273,6 +401,7 @@ impl UiNode {
         match &mut self {
             Self::Row { gap, .. }
             | Self::Column { gap, .. }
+            | Self::ScrollArea { gap, .. }
             | Self::Card { gap, .. } => *gap = gap_px,
             _ => {}
         }
@@ -283,6 +412,7 @@ impl UiNode {
         match &mut self {
             Self::Row { children, .. }
             | Self::Column { children, .. }
+            | Self::ScrollArea { children, .. }
             | Self::Card { children, .. } => children.push(child),
             _ => {}
         }
@@ -305,11 +435,37 @@ impl UiNode {
 
     pub fn interactive_id(mut self, id: impl Into<String>) -> Self {
         match &mut self {
-            Self::Text { interactive_id, .. } | Self::Card { interactive_id, .. } => {
+            Self::Text { interactive_id, .. }
+            | Self::Card { interactive_id, .. }
+            | Self::ImageCard { interactive_id, .. } => {
                 *interactive_id = Some(id.into());
             }
             _ => {}
         }
         self
+    }
+
+    fn inject_image_rgba(&mut self, target_id: &str, pixels: &[u8], w: u32, h: u32) {
+        match self {
+            Self::ImageCard {
+                rgba,
+                rgba_size,
+                interactive_id,
+                ..
+            } => {
+                if interactive_id.as_deref() == Some(target_id) {
+                    *rgba = Some(pixels.to_vec());
+                    *rgba_size = (w, h);
+                }
+            }
+            Self::Row { children, .. }
+            | Self::Column { children, .. }
+            | Self::Card { children, .. } => {
+                for ch in children {
+                    ch.inject_image_rgba(target_id, pixels, w, h);
+                }
+            }
+            _ => {}
+        }
     }
 }

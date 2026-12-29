@@ -1,13 +1,19 @@
+mod blur;
 mod config;
 mod input;
 mod ipc;
 mod launcher;
 mod layout;
+mod lyrics;
 mod notifications;
+mod overview;
 mod render;
 mod screenshot;
+mod shell_config;
 mod state;
 mod tty;
+mod visualizer;
+mod wallpapers;
 
 use std::{env, process::Stdio, sync::Arc, time::Duration};
 

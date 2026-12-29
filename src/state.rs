@@ -83,13 +83,16 @@ use smithay::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
+    blur::BackdropBlur,
     config::{ConfigWatcher, HorizonConfig},
+    shell_config::{ShellConfigFile, ShellConfigWatcher},
     ipc::{IpcCommand, IpcRequest},
     launcher::LauncherState,
     layout::{self, Mode, WindowState, DEFAULT_WINDOW_SIZE},
     notifications::NotificationManager,
     render,
     screenshot::ScreenshotState,
+    wallpapers::WallpaperPickerState,
 };
 
 pub const MIN_ZOOM: f64 = 0.2;
@@ -139,29 +142,76 @@ pub struct HorizonState {
     pub space: Space<Window>,
 
     pub mode: Mode,
-    pub mode_anim: Option<f64>,
+    pub mode_anim: Option<(f64, f64)>,
     pub saved_canvas_camera: Option<((f64, f64), f64)>,
     pub windows: Vec<WindowState>,
     pub layer_surfaces: Vec<LayerSurface>,
     pub popups: PopupManager,
     pub notifications: NotificationManager,
     pub ui_runtime: horizon_ui::UiRuntime,
+    pub widget_ui_runtime: horizon_ui::UiRuntime,
+    pub backdrop_blur: BackdropBlur,
+    pub wallpaper_blur: BackdropBlur,
+    pub widget_blur: BackdropBlur,
+    pub bar_blur: BackdropBlur,
+    pub launcher_blur: BackdropBlur,
+    pub overview_blur: BackdropBlur,
+    pub window_blur: BackdropBlur,
+    pub wallpaper_blur_t: f32,
+    pub wallpaper_blur_factor: f32,
+    pub wallpaper_blur_target: f32,
+    pub shadow_shader: crate::render::ShadowShader,
+    pub border_shader: crate::render::BorderShader,
+    pub orbit_shader: crate::render::OrbitShader,
+    pub overview: crate::overview::OverviewState,
     pub launcher: LauncherState,
+    pub wallpapers: WallpaperPickerState,
     pub screenshot: ScreenshotState,
     pub ipc_socket_path: Option<std::path::PathBuf>,
-    shell_reloader: ShellReloader,
+    pub shell_reloader: ShellReloader,
     ui_last_mode: Option<Mode>,
     ui_last_size: (i32, i32),
     ui_last_config: Option<crate::config::UiConfig>,
+    ui_last_shell_config: Option<ShellConfigFile>,
     ui_last_launcher_rev: u64,
+    ui_last_wallpapers_rev: u64,
+    ui_last_border_sig: (i32, i32, String, String),
     ui_last_time_check: Instant,
     ui_time_str: String,
+    widget_last_size: (i32, i32),
+    widget_last_shell_config: Option<ShellConfigFile>,
+    widget_last_time_check: Instant,
+    widget_time_str: String,
+    widget_calendar_date: Option<(i32, u32, u32, String)>,
+    widget_lyrics_display: crate::lyrics::LyricsDisplay,
+    pub lyrics_service: crate::lyrics::LyricsService,
+    pub widget_time_offset: (f64, f64),
+    pub widget_time_parallax: (f64, f64),
+    pub widget_calendar_offset: (f64, f64),
+    pub widget_calendar_parallax: (f64, f64),
+    pub widget_lyrics_offset: (f64, f64),
+    pub widget_lyrics_parallax: (f64, f64),
+    pub widget_text_offset: (f64, f64),
+    pub widget_text_parallax: (f64, f64),
+    pub widget_recorder_offset: (f64, f64),
+    pub widget_recorder_parallax: (f64, f64),
+    pub recorder_process: Option<std::process::Child>,
+    pub recorder_paused: bool,
+    pub recorder_output_path: Option<std::path::PathBuf>,
+    widget_last_recorder_state: Option<(bool, bool)>,
+    pub dragging_widget: Option<(String, (f64, f64), (f64, f64), (f64, f64, f64, f64))>,
     pub config: HorizonConfig,
     pub config_watcher: ConfigWatcher,
+    pub shell_config: ShellConfigFile,
+    pub shell_config_watcher: ShellConfigWatcher,
     pub active_window_idx: Option<usize>,
     pub camera_offset: (f64, f64),
     pub prev_camera_offset: (f64, f64),
     pub wallpaper_parallax: (f64, f64),
+    pub visualizer: crate::visualizer::VisualizerManager,
+    pub visualizer_shader: render::VisualizerShader,
+    pub visualizer_bar_elems: Vec<smithay::backend::renderer::gles::element::PixelShaderElement>,
+    pub visualizer_shadow_elems: Vec<smithay::backend::renderer::gles::element::PixelShaderElement>,
     pub camera_velocity: (f64, f64),
     pub camera_target: Option<(f64, f64)>,
     pub pan_samples: VecDeque<(Instant, f64, f64)>,
@@ -179,6 +229,8 @@ pub struct HorizonState {
     pub resizing_window: Option<(usize, (f64, f64), (i32, i32))>,
     pub pending_resize_size: Option<(usize, (i32, i32))>,
     pub last_resize_size: (i32, i32),
+    pub resize_in_flight: bool,
+    pub last_resize_configure_time: Instant,
 
     pub socket_name: String,
     pub start_time: Instant,
@@ -218,6 +270,7 @@ impl HorizonState {
         let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&display_handle);
+        let (shell_config_watcher, shell_config) = ShellConfigWatcher::init();
 
         Self {
             display_handle,
@@ -252,22 +305,69 @@ impl HorizonState {
             popups: PopupManager::default(),
             notifications,
             ui_runtime: horizon_ui::UiRuntime::new(),
+            widget_ui_runtime: horizon_ui::UiRuntime::new(),
+            backdrop_blur: BackdropBlur::new(),
+            wallpaper_blur: BackdropBlur::new(),
+            widget_blur: BackdropBlur::new(),
+            bar_blur: BackdropBlur::new(),
+            launcher_blur: BackdropBlur::new(),
+            overview_blur: BackdropBlur::new(),
+            window_blur: BackdropBlur::new(),
+            wallpaper_blur_t: 1.0,
+            wallpaper_blur_factor: 1.0,
+            wallpaper_blur_target: 1.0,
+            shadow_shader: crate::render::ShadowShader::default(),
+            border_shader: crate::render::BorderShader::default(),
+            orbit_shader: crate::render::OrbitShader::default(),
+            overview: crate::overview::OverviewState::default(),
             launcher: LauncherState::new(),
+            wallpapers: WallpaperPickerState::new(),
             screenshot: ScreenshotState::new(),
             ipc_socket_path: None,
             shell_reloader: ShellReloader::new(),
             ui_last_mode: None,
             ui_last_size: (0, 0),
             ui_last_config: None,
+            ui_last_shell_config: None,
             ui_last_launcher_rev: u64::MAX,
+            ui_last_wallpapers_rev: u64::MAX,
+            ui_last_border_sig: (0, 0, String::new(), String::new()),
             ui_last_time_check: Instant::now(),
             ui_time_str: String::new(),
+            widget_last_size: (0, 0),
+            widget_last_shell_config: None,
+            widget_last_time_check: Instant::now(),
+            widget_time_str: String::new(),
+            widget_calendar_date: None,
+            widget_lyrics_display: crate::lyrics::LyricsDisplay::default(),
+            lyrics_service: crate::lyrics::LyricsService::new(),
+            widget_time_offset: (0.0, 0.0),
+            widget_time_parallax: (0.0, 0.0),
+            widget_calendar_offset: (0.0, 0.0),
+            widget_calendar_parallax: (0.0, 0.0),
+            widget_lyrics_offset: (0.0, 0.0),
+            widget_lyrics_parallax: (0.0, 0.0),
+            widget_text_offset: (0.0, 0.0),
+            widget_text_parallax: (0.0, 0.0),
+            widget_recorder_offset: (0.0, 0.0),
+            widget_recorder_parallax: (0.0, 0.0),
+            recorder_process: None,
+            recorder_paused: false,
+            recorder_output_path: None,
+            widget_last_recorder_state: None,
+            dragging_widget: None,
             config,
             config_watcher,
+            shell_config,
+            shell_config_watcher,
             active_window_idx: None,
             camera_offset: (0.0, 0.0),
             prev_camera_offset: (0.0, 0.0),
             wallpaper_parallax: (0.0, 0.0),
+            visualizer: crate::visualizer::VisualizerManager::new(),
+            visualizer_shader: render::VisualizerShader::default(),
+            visualizer_bar_elems: Vec::new(),
+            visualizer_shadow_elems: Vec::new(),
             camera_velocity: (0.0, 0.0),
             camera_target: None,
             pan_samples: VecDeque::new(),
@@ -284,6 +384,8 @@ impl HorizonState {
             resizing_window: None,
             pending_resize_size: None,
             last_resize_size: (0, 0),
+            resize_in_flight: false,
+            last_resize_configure_time: Instant::now(),
             socket_name,
             start_time: Instant::now(),
             last_frame_time: Instant::now(),
@@ -347,11 +449,17 @@ impl HorizonState {
             .windows
             .iter()
             .any(|w| w.is_closing || w.anim_open < 1.0);
+        let wallpaper_blur_active = self.config.blur_off_when_active_enabled()
+            && (self.wallpaper_blur_t - self.wallpaper_blur_target).abs() > 0.001;
         zoom_active
             || camera_active
             || windows_active
+            || wallpaper_blur_active
             || self.mode_anim.is_some()
+            || self.overview.is_active()
             || self.launcher.is_animating()
+            || self.wallpapers.is_animating()
+            || self.visualizer.is_active(&self.config.visualizer)
             || self.resizing_window.is_some()
             || self.pending_resize_size.is_some()
     }
@@ -379,8 +487,18 @@ impl HorizonState {
         let mode_changed = self.ui_last_mode != Some(self.mode);
         let size_changed = self.ui_last_size != self.output_size;
         let config_changed = self.ui_last_config.as_ref() != Some(&self.config.ui);
+        let shell_config_changed = self.ui_last_shell_config.as_ref() != Some(&self.shell_config);
         let launcher_rev = self.launcher.revision();
         let launcher_changed = self.ui_last_launcher_rev != launcher_rev;
+        let wallpapers_rev = self.wallpapers.revision();
+        let wallpapers_changed = self.ui_last_wallpapers_rev != wallpapers_rev;
+        let border_sig = (
+            self.config.border.width,
+            self.config.corner_radius,
+            self.config.border.active_color.clone(),
+            self.config.border.inactive_color.clone(),
+        );
+        let border_changed = self.ui_last_border_sig != border_sig;
 
         if reloaded
             || theme_changed
@@ -388,14 +506,23 @@ impl HorizonState {
             || size_changed
             || time_changed
             || config_changed
+            || shell_config_changed
             || launcher_changed
+            || wallpapers_changed
+            || (self.wallpapers.is_open && border_changed)
         {
             self.ui_last_mode = Some(self.mode);
             self.ui_last_size = self.output_size;
             self.ui_last_config = Some(self.config.ui.clone());
+            self.ui_last_shell_config = Some(self.shell_config.clone());
             self.ui_last_launcher_rev = launcher_rev;
+            self.ui_last_wallpapers_rev = wallpapers_rev;
+            self.ui_last_border_sig = border_sig;
 
-            if !self.config.ui.enabled && !self.launcher.is_visible() {
+            if !self.config.ui.enabled
+                && !self.launcher.is_visible()
+                && !self.wallpapers.is_visible()
+            {
                 self.ui_runtime.set_panels(Vec::new(), self.output_size);
                 return;
             }
@@ -449,12 +576,24 @@ impl HorizonState {
             };
 
             if self.launcher.is_visible() {
-                panels.push(self.launcher.build_panel(&theme));
+                let launcher_style = self.shell_config.resolve_launcher();
+                panels.push(self.launcher.build_panel(&theme, &launcher_style));
+            }
+            if self.wallpapers.is_visible() {
+                let wallpapers_style = self.shell_config.resolve_wallpapers();
+                panels.push(self.wallpapers.build_panel(
+                    &self.shell_reloader,
+                    &theme,
+                    &self.config,
+                    &wallpapers_style,
+                    self.output_size,
+                ));
             }
 
             let cfg = &self.config.ui;
+            let bar_style = self.shell_config.resolve_bar();
             for panel in &mut panels {
-                if panel.id == "launcher" {
+                if panel.id == "launcher" || panel.id == "wallpaper-wheel" {
                     continue;
                 }
                 if let Some(r) = cfg.corner_radius {
@@ -469,10 +608,482 @@ impl HorizonState {
                 if let Some(sr) = cfg.shadow_radius {
                     panel.shadow_radius = sr.max(0.0);
                 }
+                if panel.id == "top-bar" {
+                    panel.corner_radius = bar_style.corner_radius.max(0.0);
+                    let mut bg = panel.bg_color.unwrap_or(theme.surface_container);
+                    bg[3] = ((bg[3] as f32 / 255.0) * bar_style.opacity * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    panel.bg_color = Some(bg);
+                    let mut border = panel.border_color.unwrap_or(theme.outline_variant);
+                    border[3] = ((border[3] as f32 / 255.0) * bar_style.opacity * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    panel.border_color = Some(border);
+                    panel.shadow_opacity *= bar_style.opacity;
+                }
             }
 
             self.ui_runtime.set_panels(panels, self.output_size);
         }
+
+        self.poll_recorder_process();
+        self.sync_widget_panels(reloaded);
+    }
+
+    fn resolve_widget_colors(
+        color_cfg: &str,
+        bg_cfg: &str,
+        opacity: f32,
+        theme: &horizon_ui::M3Theme,
+    ) -> ([u8; 4], [u8; 4], [u8; 4]) {
+        let text_color = if color_cfg.trim().eq_ignore_ascii_case("matugen") {
+            theme.on_surface
+        } else {
+            crate::config::parse_hex_color(color_cfg, theme.on_surface)
+        };
+        let mut bg_color = if bg_cfg.trim().eq_ignore_ascii_case("matugen") {
+            theme.surface_container
+        } else {
+            crate::config::parse_hex_color(bg_cfg, theme.surface_container)
+        };
+        bg_color[3] = ((bg_color[3] as f32 / 255.0) * opacity * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let mut border_color = theme.outline_variant;
+        border_color[3] = ((border_color[3] as f32 / 255.0) * opacity.max(0.25) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        (text_color, bg_color, border_color)
+    }
+
+    fn query_current_calendar_date() -> (i32, u32, u32, String) {
+        if let Ok(out) = Command::new("date").arg("+%Y|%m|%d|%B %Y").output() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let mut parts = s.splitn(4, '|');
+            if let (Some(y), Some(m), Some(d), Some(label)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                if let (Ok(year), Ok(month), Ok(day)) =
+                    (y.parse::<i32>(), m.parse::<u32>(), d.parse::<u32>())
+                {
+                    if (1..=12).contains(&month) && (1..=31).contains(&day) && !label.is_empty() {
+                        return (year, month, day, label.to_string());
+                    }
+                }
+            }
+        }
+        (2026, 1, 1, "January 2026".to_string())
+    }
+
+    fn sync_widget_panels(&mut self, shell_reloaded: bool) {
+        let time_cfg = self.shell_config.widget.resolve_time();
+        let cal_cfg = self.shell_config.widget.resolve_calendar();
+        let lyrics_cfg = self.shell_config.widget.resolve_lyrics();
+        let text_cfg = self.shell_config.widget.resolve_text();
+        let rec_cfg = self.shell_config.widget.resolve_recorder();
+        let format_changed = self
+            .widget_last_shell_config
+            .as_ref()
+            .is_none_or(|prev| prev.widget.time.format != self.shell_config.widget.time.format);
+        let poll_secs = if time_cfg.format.contains("%S") { 1 } else { 5 };
+        let mut time_changed = false;
+        let mut calendar_changed = false;
+        if self.widget_time_str.is_empty()
+            || self.widget_calendar_date.is_none()
+            || format_changed
+            || self.widget_last_time_check.elapsed().as_secs() >= poll_secs
+        {
+            self.widget_last_time_check = Instant::now();
+            let arg = format!("+{}", time_cfg.format);
+            if let Ok(out) = Command::new("date").arg(&arg).output() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() && s != self.widget_time_str {
+                    self.widget_time_str = s;
+                    time_changed = true;
+                }
+            }
+            if self.widget_time_str.is_empty() {
+                self.widget_time_str = "--:--".to_string();
+                time_changed = true;
+            }
+
+            let new_cal = Self::query_current_calendar_date();
+            if self.widget_calendar_date.as_ref() != Some(&new_cal) {
+                self.widget_calendar_date = Some(new_cal);
+                calendar_changed = true;
+            }
+        }
+
+        let current_lyrics = if lyrics_cfg.enabled {
+            self.lyrics_service.current_display()
+        } else {
+            crate::lyrics::LyricsDisplay::default()
+        };
+        let lyrics_changed = current_lyrics != self.widget_lyrics_display;
+        if lyrics_changed {
+            self.widget_lyrics_display = current_lyrics;
+        }
+
+        let theme_changed = self.widget_ui_runtime.poll_theme_reload();
+        let size_changed = self.widget_last_size != self.output_size;
+        let shell_config_changed = self.widget_last_shell_config.as_ref() != Some(&self.shell_config);
+        let recorder_state = (self.recorder_process.is_some(), self.recorder_paused);
+        let recorder_changed = self.widget_last_recorder_state != Some(recorder_state);
+
+        if !(shell_reloaded
+            || theme_changed
+            || size_changed
+            || time_changed
+            || calendar_changed
+            || lyrics_changed
+            || recorder_changed
+            || shell_config_changed)
+        {
+            return;
+        }
+
+        self.widget_last_size = self.output_size;
+        self.widget_last_recorder_state = Some(recorder_state);
+        if let Some(prev) = self.widget_last_shell_config.as_ref() {
+            let prev_t = prev.widget.resolve_time();
+            if prev_t.center_in != time_cfg.center_in || prev_t.offset != time_cfg.offset {
+                self.widget_time_offset = (0.0, 0.0);
+            }
+            let prev_c = prev.widget.resolve_calendar();
+            if prev_c.center_in != cal_cfg.center_in || prev_c.offset != cal_cfg.offset {
+                self.widget_calendar_offset = (0.0, 0.0);
+            }
+            let prev_l = prev.widget.resolve_lyrics();
+            if prev_l.center_in != lyrics_cfg.center_in || prev_l.offset != lyrics_cfg.offset {
+                self.widget_lyrics_offset = (0.0, 0.0);
+            }
+            let prev_tx = prev.widget.resolve_text();
+            if prev_tx.center_in != text_cfg.center_in || prev_tx.offset != text_cfg.offset {
+                self.widget_text_offset = (0.0, 0.0);
+            }
+            let prev_rec = prev.widget.resolve_recorder();
+            if prev_rec.center_in != rec_cfg.center_in || prev_rec.offset != rec_cfg.offset {
+                self.widget_recorder_offset = (0.0, 0.0);
+            }
+        }
+        self.widget_last_shell_config = Some(self.shell_config.clone());
+
+        if !time_cfg.enabled
+            && !cal_cfg.enabled
+            && !lyrics_cfg.enabled
+            && !text_cfg.enabled
+            && !rec_cfg.enabled
+        {
+            self.widget_ui_runtime.set_panels(Vec::new(), self.output_size);
+            return;
+        }
+
+        let theme = self.widget_ui_runtime.theme().clone();
+        let (text_color, bg_color, border_color) = Self::resolve_widget_colors(
+            &time_cfg.color,
+            &time_cfg.bg_color,
+            time_cfg.opacity,
+            &theme,
+        );
+        let (cal_text_color, cal_bg_color, cal_border_color) = Self::resolve_widget_colors(
+            &cal_cfg.color,
+            &cal_cfg.bg_color,
+            cal_cfg.opacity,
+            &theme,
+        );
+        let (lyrics_text_color, lyrics_bg_color, lyrics_border_color) = Self::resolve_widget_colors(
+            &lyrics_cfg.color,
+            &lyrics_cfg.bg_color,
+            lyrics_cfg.opacity,
+            &theme,
+        );
+        let (tx_text_color, tx_bg_color, tx_border_color) = Self::resolve_widget_colors(
+            &text_cfg.color,
+            &text_cfg.bg_color,
+            text_cfg.opacity,
+            &theme,
+        );
+        let (rec_text_color, rec_bg_color, rec_border_color) = Self::resolve_widget_colors(
+            &rec_cfg.color,
+            &rec_cfg.bg_color,
+            rec_cfg.opacity,
+            &theme,
+        );
+        let lyrics_muted_color = [
+            lyrics_text_color[0],
+            lyrics_text_color[1],
+            lyrics_text_color[2],
+            ((lyrics_text_color[3] as f32) * 0.42).round().clamp(0.0, 255.0) as u8,
+        ];
+        let cal_muted_color = [
+            cal_text_color[0],
+            cal_text_color[1],
+            cal_text_color[2],
+            ((cal_text_color[3] as f32) * 0.6).round().clamp(0.0, 255.0) as u8,
+        ];
+        let (cal_year, cal_month, cal_day, cal_label) = self
+            .widget_calendar_date
+            .clone()
+            .unwrap_or_else(|| (2026, 1, 1, "January 2026".to_string()));
+
+        let spec_json = serde_json::json!({
+            "time": {
+                "enabled": time_cfg.enabled,
+                "time_text": self.widget_time_str,
+                "width": time_cfg.width,
+                "height": time_cfg.height,
+                "font_size": time_cfg.font_size,
+                "text_color": text_color,
+                "background": time_cfg.background,
+                "bg_color": bg_color,
+                "border_color": border_color,
+                "border_width": time_cfg.border_width,
+                "corner_radius": time_cfg.corner_radius,
+                "shadow": time_cfg.shadow,
+                "center_in": time_cfg.center_in,
+                "margin": time_cfg.margin,
+            },
+            "calendar": {
+                "enabled": cal_cfg.enabled,
+                "year": cal_year,
+                "month": cal_month,
+                "day": cal_day,
+                "month_label": cal_label,
+                "width": cal_cfg.width,
+                "height": cal_cfg.height,
+                "font_size": cal_cfg.font_size,
+                "text_color": cal_text_color,
+                "muted_color": cal_muted_color,
+                "accent_color": theme.primary,
+                "accent_text_color": theme.on_primary,
+                "background": cal_cfg.background,
+                "bg_color": cal_bg_color,
+                "border_color": cal_border_color,
+                "border_width": cal_cfg.border_width,
+                "corner_radius": cal_cfg.corner_radius,
+                "shadow": cal_cfg.shadow,
+                "center_in": cal_cfg.center_in,
+                "margin": cal_cfg.margin,
+            },
+            "lyrics": {
+                "enabled": lyrics_cfg.enabled,
+                "playing": self.widget_lyrics_display.playing,
+                "words": self.widget_lyrics_display.words,
+                "active_word_idx": self.widget_lyrics_display.active_word_idx,
+                "active_word_progress": self.widget_lyrics_display.active_word_progress,
+                "width": lyrics_cfg.width,
+                "height": lyrics_cfg.height,
+                "font_size": lyrics_cfg.font_size,
+                "text_color": lyrics_text_color,
+                "muted_color": lyrics_muted_color,
+                "background": lyrics_cfg.background,
+                "bg_color": lyrics_bg_color,
+                "border_color": lyrics_border_color,
+                "border_width": lyrics_cfg.border_width,
+                "corner_radius": lyrics_cfg.corner_radius,
+                "shadow": lyrics_cfg.shadow,
+                "center_in": lyrics_cfg.center_in,
+                "margin": lyrics_cfg.margin,
+            },
+            "text": {
+                "enabled": text_cfg.enabled,
+                "text": text_cfg.text,
+                "width": text_cfg.width,
+                "height": text_cfg.height,
+                "font_size": text_cfg.font_size,
+                "text_color": tx_text_color,
+                "background": text_cfg.background,
+                "bg_color": tx_bg_color,
+                "border_color": tx_border_color,
+                "border_width": text_cfg.border_width,
+                "corner_radius": text_cfg.corner_radius,
+                "shadow": text_cfg.shadow,
+                "center_in": text_cfg.center_in,
+                "margin": text_cfg.margin,
+            },
+            "recorder": {
+                "enabled": rec_cfg.enabled,
+                "recording": recorder_state.0,
+                "paused": recorder_state.1,
+                "width": rec_cfg.width,
+                "height": rec_cfg.height,
+                "text_color": rec_text_color,
+                "accent_color": theme.primary,
+                "stop_color": theme.error,
+                "background": rec_cfg.background,
+                "bg_color": rec_bg_color,
+                "border_color": rec_border_color,
+                "border_width": rec_cfg.border_width,
+                "corner_radius": rec_cfg.corner_radius,
+                "shadow": rec_cfg.shadow,
+                "center_in": rec_cfg.center_in,
+                "margin": rec_cfg.margin,
+            },
+            "theme": theme,
+        });
+
+        let panels = serde_json::to_vec(&spec_json)
+            .ok()
+            .and_then(|bytes| self.shell_reloader.build_widgets(&bytes))
+            .unwrap_or_else(|| {
+                let anchor = match time_cfg.center_in {
+                    crate::shell_config::WidgetAnchor::Center => horizon_ui::Anchor::Center,
+                    crate::shell_config::WidgetAnchor::Right => horizon_ui::Anchor::Right,
+                    crate::shell_config::WidgetAnchor::Left => horizon_ui::Anchor::Left,
+                    crate::shell_config::WidgetAnchor::Bottom => horizon_ui::Anchor::Bottom,
+                    crate::shell_config::WidgetAnchor::Top => horizon_ui::Anchor::Top,
+                    crate::shell_config::WidgetAnchor::TopLeft => horizon_ui::Anchor::TopLeft,
+                    crate::shell_config::WidgetAnchor::TopRight => horizon_ui::Anchor::TopRight,
+                    crate::shell_config::WidgetAnchor::BottomLeft => horizon_ui::Anchor::BottomLeft,
+                    crate::shell_config::WidgetAnchor::BottomRight => horizon_ui::Anchor::BottomRight,
+                };
+                let mut panel = horizon_ui::UiPanel::new("widget-time")
+                    .anchor(anchor)
+                    .margin(time_cfg.margin)
+                    .width(time_cfg.width)
+                    .height(time_cfg.height)
+                    .child(
+                        horizon_ui::UiNode::column()
+                            .child(horizon_ui::UiNode::spacer())
+                            .child(
+                                horizon_ui::UiNode::row()
+                                    .child(horizon_ui::UiNode::spacer())
+                                    .child(
+                                        horizon_ui::UiNode::text(&self.widget_time_str)
+                                            .font_size(time_cfg.font_size)
+                                            .color(text_color),
+                                    )
+                                    .child(horizon_ui::UiNode::spacer()),
+                            )
+                            .child(horizon_ui::UiNode::spacer()),
+                    );
+                if time_cfg.background {
+                    panel = panel
+                        .corner_radius(time_cfg.corner_radius)
+                        .bg_color(bg_color)
+                        .border_color(border_color)
+                        .border_width(time_cfg.border_width);
+                    if time_cfg.shadow {
+                        panel = panel.shadow(0.28, 14.0, [0.0, 4.0]);
+                    } else {
+                        panel = panel.shadow(0.0, 0.0, [0.0, 0.0]);
+                    }
+                } else {
+                    panel = panel
+                        .corner_radius(0.0)
+                        .bg_color([0, 0, 0, 0])
+                        .border_color([0, 0, 0, 0])
+                        .border_width(0.0)
+                        .shadow(0.0, 0.0, [0.0, 0.0]);
+                }
+                vec![panel]
+            });
+
+        self.widget_ui_runtime.set_panels(panels, self.output_size);
+    }
+
+    pub fn widget_offset(&self, widget_id: &str) -> (f64, f64) {
+        match widget_id {
+            "widget-calendar" => self.widget_calendar_offset,
+            "widget-lyrics" => self.widget_lyrics_offset,
+            "widget-text" => self.widget_text_offset,
+            "widget-recorder" => self.widget_recorder_offset,
+            _ => self.widget_time_offset,
+        }
+    }
+
+    pub fn set_widget_offset(&mut self, widget_id: &str, offset: (f64, f64)) {
+        match widget_id {
+            "widget-calendar" => self.widget_calendar_offset = offset,
+            "widget-lyrics" => self.widget_lyrics_offset = offset,
+            "widget-text" => self.widget_text_offset = offset,
+            "widget-recorder" => self.widget_recorder_offset = offset,
+            _ => self.widget_time_offset = offset,
+        }
+    }
+
+    fn check_widget_hit(
+        &self,
+        pos: (f64, f64),
+        id: &str,
+        enabled: bool,
+        cfg_offset: [f32; 2],
+        user_offset: (f64, f64),
+        parallax: (f64, f64),
+    ) -> Option<(String, (f64, f64, f64, f64))> {
+        if !enabled {
+            return None;
+        }
+        let rect = self.widget_ui_runtime.panel_rect(id)?;
+        let base_x = rect.x as f64 + cfg_offset[0] as f64 + parallax.0;
+        let base_y = rect.y as f64 + cfg_offset[1] as f64 + parallax.1;
+        let x = base_x + user_offset.0;
+        let y = base_y + user_offset.1;
+        let w = rect.w as f64;
+        let h = rect.h as f64;
+        if pos.0 >= x && pos.0 <= x + w && pos.1 >= y && pos.1 <= y + h {
+            Some((id.to_string(), (base_x, base_y, w, h)))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `(widget_id, (base_x, base_y, w, h))` if `pos` is over a visible desktop widget.
+    pub fn widget_under_screen_pos(&self, pos: (f64, f64)) -> Option<(String, (f64, f64, f64, f64))> {
+        let rec_cfg = self.shell_config.widget.resolve_recorder();
+        if let Some(hit) = self.check_widget_hit(
+            pos,
+            "widget-recorder",
+            rec_cfg.enabled,
+            rec_cfg.offset,
+            self.widget_recorder_offset,
+            self.widget_recorder_parallax,
+        ) {
+            return Some(hit);
+        }
+        let text_cfg = self.shell_config.widget.resolve_text();
+        if let Some(hit) = self.check_widget_hit(
+            pos,
+            "widget-text",
+            text_cfg.enabled,
+            text_cfg.offset,
+            self.widget_text_offset,
+            self.widget_text_parallax,
+        ) {
+            return Some(hit);
+        }
+        let lyrics_cfg = self.shell_config.widget.resolve_lyrics();
+        if let Some(hit) = self.check_widget_hit(
+            pos,
+            "widget-lyrics",
+            lyrics_cfg.enabled,
+            lyrics_cfg.offset,
+            self.widget_lyrics_offset,
+            self.widget_lyrics_parallax,
+        ) {
+            return Some(hit);
+        }
+        let cal_cfg = self.shell_config.widget.resolve_calendar();
+        if let Some(hit) = self.check_widget_hit(
+            pos,
+            "widget-calendar",
+            cal_cfg.enabled,
+            cal_cfg.offset,
+            self.widget_calendar_offset,
+            self.widget_calendar_parallax,
+        ) {
+            return Some(hit);
+        }
+        let time_cfg = self.shell_config.widget.resolve_time();
+        self.check_widget_hit(
+            pos,
+            "widget-time",
+            time_cfg.enabled,
+            time_cfg.offset,
+            self.widget_time_offset,
+            self.widget_time_parallax,
+        )
     }
 
     /// Initializes `zwp_linux_dmabuf_v1` global with renderer formats and optional DRM device id.
@@ -577,27 +1188,48 @@ impl HorizonState {
 
     /// Updates config hot-reload, camera inertia, target centering, notifications, and window animations.
     pub fn update_frame_state(&mut self) {
-        if let Some((idx, size)) = self.pending_resize_size.take() {
-            if idx < self.windows.len() && size != self.last_resize_size {
-                self.last_resize_size = size;
-                if let Some(toplevel) = self.windows[idx].window.toplevel() {
-                    toplevel.with_pending_state(|s| {
-                        s.states.set(xdg_toplevel::State::Resizing);
-                        s.size = Some(size.into());
-                    });
-                    toplevel.send_configure();
-                } else if let Some(x11) = self.windows[idx].window.x11_surface() {
-                    let pos = self.windows[idx].canvas_pos;
-                    let _ = x11.configure(Rectangle::new(
-                        (pos.0.round() as i32, pos.1.round() as i32).into(),
-                        size.into(),
-                    ));
+        if let Some((idx, size)) = self.pending_resize_size {
+            if idx >= self.windows.len() || size == self.last_resize_size {
+                self.pending_resize_size = None;
+            } else {
+                const RESIZE_MIN_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_millis(8);
+                const RESIZE_IN_FLIGHT_TIMEOUT: std::time::Duration =
+                    std::time::Duration::from_millis(50);
+                let elapsed = self.last_resize_configure_time.elapsed();
+                let ready = if self.resize_in_flight {
+                    elapsed >= RESIZE_IN_FLIGHT_TIMEOUT
+                } else {
+                    elapsed >= RESIZE_MIN_INTERVAL
+                };
+                if ready {
+                    self.pending_resize_size = None;
+                    self.last_resize_size = size;
+                    self.resize_in_flight = true;
+                    self.last_resize_configure_time = Instant::now();
+                    if let Some(toplevel) = self.windows[idx].window.toplevel() {
+                        toplevel.with_pending_state(|s| {
+                            s.states.set(xdg_toplevel::State::Resizing);
+                            s.size = Some(size.into());
+                        });
+                        toplevel.send_configure();
+                    } else if let Some(x11) = self.windows[idx].window.x11_surface() {
+                        let pos = self.windows[idx].canvas_pos;
+                        let _ = x11.configure(Rectangle::new(
+                            (pos.0.round() as i32, pos.1.round() as i32).into(),
+                            size.into(),
+                        ));
+                    }
                 }
             }
         }
         if let Some(new_cfg) = self.config_watcher.poll_reload() {
             self.apply_reloaded_config(new_cfg);
         }
+        if let Some(new_shell_cfg) = self.shell_config_watcher.poll_reload() {
+            self.shell_config = new_shell_cfg;
+        }
+        self.wallpapers.poll_thumbnails();
         self.notifications.tick();
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame_time).as_secs_f64().min(0.05);
@@ -606,6 +1238,41 @@ impl HorizonState {
         let anim_enabled = self.config.animations.enabled;
         let anim_speed = self.config.animations.speed.max(0.1);
         self.launcher.tick(dt * anim_speed, anim_enabled);
+        self.wallpapers.tick(dt * anim_speed, anim_enabled);
+        self.overview.tick(dt, anim_enabled, anim_speed);
+        if self.overview.is_active() {
+            self.overview.ensure_orbit_assignments(
+                &mut self.windows,
+                self.active_window_idx,
+                self.output_size,
+            );
+        }
+        if self.config.blur_off_when_active_enabled() {
+            let is_moving = self.is_panning
+                || self.camera_target.is_some()
+                || self.camera_velocity.0.abs() > 2.0
+                || self.camera_velocity.1.abs() > 2.0
+                || (self.zoom - self.zoom_target).abs() > 1e-4
+                || self.zoom_velocity.abs() > 1e-3
+                || self.dragging_window.is_some()
+                || self.resizing_window.is_some()
+                || self.mode_anim.is_some();
+            self.wallpaper_blur_target = if is_moving { 0.0 } else { 1.0 };
+
+            let diff = self.wallpaper_blur_target - self.wallpaper_blur_t;
+            let step = (dt * 4.0 * anim_speed) as f32;
+            if !anim_enabled || diff.abs() <= step {
+                self.wallpaper_blur_t = self.wallpaper_blur_target;
+            } else {
+                self.wallpaper_blur_t = (self.wallpaper_blur_t + diff.signum() * step).clamp(0.0, 1.0);
+            }
+            let t = self.wallpaper_blur_t;
+            self.wallpaper_blur_factor = t * t * (3.0 - 2.0 * t);
+        } else {
+            self.wallpaper_blur_t = 1.0;
+            self.wallpaper_blur_factor = 1.0;
+            self.wallpaper_blur_target = 1.0;
+        }
         self.sync_ui_panels();
 
         // Spring-animated zoom in log-space around `zoom_anchor`
@@ -683,14 +1350,31 @@ impl HorizonState {
             }
         }
 
-        // Mode transition morphing between Infinite Canvas and Tiling
-        if let Some(progress) = self.mode_anim {
-            let next_progress = if anim_enabled {
-                (progress + (dt * anim_speed) / 0.25).min(1.0)
+        // Mode transition morphing between Infinite Canvas and Tiling (spring physics)
+        if let Some((mut progress, mut velocity)) = self.mode_anim {
+            if anim_enabled {
+                let omega = 13.5 * anim_speed;
+                let zeta = 0.72;
+                let k = omega * omega;
+                let c = 2.0 * zeta * omega;
+                let sub_steps = ((dt / 0.002).ceil() as usize).clamp(1, 32);
+                let sub_dt = dt / sub_steps as f64;
+                for _ in 0..sub_steps {
+                    let accel = -k * (progress - 1.0) - c * velocity;
+                    velocity += accel * sub_dt;
+                    progress += velocity * sub_dt;
+                }
+                if (1.0 - progress).abs() < 1e-3 && velocity.abs() < 1e-3 {
+                    progress = 1.0;
+                    self.mode_anim = None;
+                } else {
+                    self.mode_anim = Some((progress, velocity));
+                }
             } else {
-                1.0
-            };
-            let k = layout::ease_out_cubic(next_progress);
+                progress = 1.0;
+                self.mode_anim = None;
+            }
+            let k = progress;
             for win in &mut self.windows {
                 if win.is_fullscreen
                     || win
@@ -708,23 +1392,16 @@ impl HorizonState {
                     ),
                 };
                 let start = win.anim_start_rect;
+                let w = (start.size.w + (target.size.w - start.size.w) * k).max(1.0);
+                let h = (start.size.h + (target.size.h - start.size.h) * k).max(1.0);
                 win.current_rect = Rectangle::new(
                     (
                         start.loc.x + (target.loc.x - start.loc.x) * k,
                         start.loc.y + (target.loc.y - start.loc.y) * k,
                     )
                         .into(),
-                    (
-                        start.size.w + (target.size.w - start.size.w) * k,
-                        start.size.h + (target.size.h - start.size.h) * k,
-                    )
-                        .into(),
+                    (w, h).into(),
                 );
-            }
-            if next_progress >= 1.0 {
-                self.mode_anim = None;
-            } else {
-                self.mode_anim = Some(next_progress);
             }
         } else {
             for win in &mut self.windows {
@@ -748,15 +1425,36 @@ impl HorizonState {
 
         if !self.is_panning {
             if let Some(target) = self.camera_target {
-                let dx = target.0 - self.camera_offset.0;
-                let dy = target.1 - self.camera_offset.1;
-                if dx.abs() < 0.5 && dy.abs() < 0.5 {
-                    self.camera_offset = target;
-                    self.camera_target = None;
+                if anim_enabled {
+                    let omega = 13.5 * anim_speed;
+                    let zeta = 0.78;
+                    let k = omega * omega;
+                    let c = 2.0 * zeta * omega;
+                    let sub_steps = ((dt / 0.002).ceil() as usize).clamp(1, 32);
+                    let sub_dt = dt / sub_steps as f64;
+                    for _ in 0..sub_steps {
+                        let ax =
+                            -k * (self.camera_offset.0 - target.0) - c * self.camera_velocity.0;
+                        let ay =
+                            -k * (self.camera_offset.1 - target.1) - c * self.camera_velocity.1;
+                        self.camera_velocity.0 += ax * sub_dt;
+                        self.camera_velocity.1 += ay * sub_dt;
+                        self.camera_offset.0 += self.camera_velocity.0 * sub_dt;
+                        self.camera_offset.1 += self.camera_velocity.1 * sub_dt;
+                    }
+                    if (target.0 - self.camera_offset.0).abs() < 0.5
+                        && (target.1 - self.camera_offset.1).abs() < 0.5
+                        && self.camera_velocity.0.abs() < 4.0
+                        && self.camera_velocity.1.abs() < 4.0
+                    {
+                        self.camera_offset = target;
+                        self.camera_velocity = (0.0, 0.0);
+                        self.camera_target = None;
+                    }
                 } else {
-                    let t = 1.0 - (-12.0 * dt).exp();
-                    self.camera_offset.0 += dx * t;
-                    self.camera_offset.1 += dy * t;
+                    self.camera_offset = target;
+                    self.camera_velocity = (0.0, 0.0);
+                    self.camera_target = None;
                 }
             } else if !self.config.inertia.enabled {
                 self.camera_velocity = (0.0, 0.0);
@@ -784,6 +1482,9 @@ impl HorizonState {
         let dy = (self.camera_offset.1 - self.prev_camera_offset.1) * self.zoom;
         self.prev_camera_offset = self.camera_offset;
 
+        self.visualizer
+            .update(&self.config.visualizer, dx, dy, self.output_size);
+
         let cfg = &self.config.effects.wallpaper_parallax;
         let scale = cfg.scale.clamp(1.0, 2.0);
         if !cfg.enabled || scale <= 1.0 {
@@ -800,6 +1501,285 @@ impl HorizonState {
             (self.wallpaper_parallax.0 - dx * cfg.strength).clamp(-max_x, max_x);
         self.wallpaper_parallax.1 =
             (self.wallpaper_parallax.1 - dy * cfg.strength).clamp(-max_y, max_y);
+
+        let w_cfg = self.shell_config.widget.resolve_time();
+        Self::step_widget_parallax(
+            &mut self.widget_time_parallax,
+            w_cfg.enabled,
+            &w_cfg.parallax,
+            dx,
+            dy,
+            out_w,
+            out_h,
+        );
+
+        let cal_cfg = self.shell_config.widget.resolve_calendar();
+        Self::step_widget_parallax(
+            &mut self.widget_calendar_parallax,
+            cal_cfg.enabled,
+            &cal_cfg.parallax,
+            dx,
+            dy,
+            out_w,
+            out_h,
+        );
+
+        let lyrics_cfg = self.shell_config.widget.resolve_lyrics();
+        Self::step_widget_parallax(
+            &mut self.widget_lyrics_parallax,
+            lyrics_cfg.enabled,
+            &lyrics_cfg.parallax,
+            dx,
+            dy,
+            out_w,
+            out_h,
+        );
+
+        let text_cfg = self.shell_config.widget.resolve_text();
+        Self::step_widget_parallax(
+            &mut self.widget_text_parallax,
+            text_cfg.enabled,
+            &text_cfg.parallax,
+            dx,
+            dy,
+            out_w,
+            out_h,
+        );
+
+        let rec_cfg = self.shell_config.widget.resolve_recorder();
+        Self::step_widget_parallax(
+            &mut self.widget_recorder_parallax,
+            rec_cfg.enabled,
+            &rec_cfg.parallax,
+            dx,
+            dy,
+            out_w,
+            out_h,
+        );
+    }
+
+    fn poll_recorder_process(&mut self) {
+        let Some(ref mut child) = self.recorder_process else {
+            return;
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    if let Some(ref path) = self.recorder_output_path {
+                        info!(path = %path.display(), "Screen recording saved");
+                    }
+                } else {
+                    let mut stderr_buf = String::new();
+                    if let Some(mut err_pipe) = child.stderr.take() {
+                        use std::io::Read;
+                        let _ = err_pipe.read_to_string(&mut stderr_buf);
+                    }
+                    warn!(
+                        status = %status,
+                        stderr = %stderr_buf.trim(),
+                        "gpu-screen-recorder exited with non-zero status"
+                    );
+                }
+                self.recorder_process = None;
+                self.recorder_paused = false;
+                self.recorder_output_path = None;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(error = %err, "Failed to poll gpu-screen-recorder process");
+                self.recorder_process = None;
+                self.recorder_paused = false;
+                self.recorder_output_path = None;
+            }
+        }
+    }
+
+    fn recorder_output_dir(spec: &str) -> std::path::PathBuf {
+        if let Some(rest) = spec.strip_prefix("~/") {
+            if let Ok(home) = std::env::var("HOME") {
+                return std::path::PathBuf::from(home).join(rest);
+            }
+        } else if spec == "~" {
+            if let Ok(home) = std::env::var("HOME") {
+                return std::path::PathBuf::from(home);
+            }
+        }
+        std::path::PathBuf::from(spec)
+    }
+
+    fn unique_recording_path(dir: &std::path::Path) -> std::path::PathBuf {
+        let stamp = Command::new("date")
+            .arg("+%Y-%m-%d_%H-%M-%S")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "recording".to_string());
+        let base = format!("recording-{stamp}");
+        let candidate = dir.join(format!("{base}.mp4"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        for i in 1..1000 {
+            let numbered = dir.join(format!("{base}-{i}.mp4"));
+            if !numbered.exists() {
+                return numbered;
+            }
+        }
+        candidate
+    }
+
+    fn resolve_recorder_target(&self, configured: &str) -> String {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() && trimmed != "screen" && trimmed != "auto" {
+            return trimmed.to_string();
+        }
+        if let Some(name) = self
+            .space
+            .outputs()
+            .next()
+            .map(|o| o.name())
+            .filter(|n| n != "winit" && !n.is_empty())
+        {
+            return name;
+        }
+        "focused".to_string()
+    }
+
+    /// Starts screen recording via `gpu-screen-recorder`, saving to `~/Video/`.
+    pub fn start_recording(&mut self) {
+        if self.recorder_process.is_some() {
+            return;
+        }
+        let rec_cfg = self.shell_config.widget.resolve_recorder();
+        let dir = Self::recorder_output_dir(&rec_cfg.output_dir);
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            warn!(dir = %dir.display(), error = %err, "Failed to create recording directory");
+            return;
+        }
+        let out_path = Self::unique_recording_path(&dir);
+        let target = self.resolve_recorder_target(&rec_cfg.target);
+        let mut cmd = Command::new("gpu-screen-recorder");
+        cmd.arg("-w")
+            .arg(&target)
+            .arg("-f")
+            .arg(rec_cfg.fps.to_string());
+        if !rec_cfg.audio.is_empty() && rec_cfg.audio != "none" {
+            cmd.arg("-a").arg(&rec_cfg.audio);
+        }
+        cmd.arg("-o")
+            .arg(&out_path)
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        match cmd.spawn()
+        {
+            Ok(child) => {
+                info!(pid = child.id(), target = %target, path = %out_path.display(), "Started gpu-screen-recorder");
+                self.recorder_process = Some(child);
+                self.recorder_paused = false;
+                self.recorder_output_path = Some(out_path);
+                self.sync_widget_panels(false);
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to spawn gpu-screen-recorder");
+            }
+        }
+    }
+
+    /// Toggles pause/resume of the active `gpu-screen-recorder` process (`SIGUSR2`).
+    pub fn toggle_pause_recording(&mut self) {
+        let Some(ref child) = self.recorder_process else {
+            return;
+        };
+        let pid = child.id().to_string();
+        match Command::new("kill").args(["-USR2", &pid]).status() {
+            Ok(status) if status.success() => {
+                self.recorder_paused = !self.recorder_paused;
+                info!(paused = self.recorder_paused, "Toggled gpu-screen-recorder pause");
+                self.sync_widget_panels(false);
+            }
+            Ok(status) => {
+                warn!(status = %status, "kill -USR2 gpu-screen-recorder failed");
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to send SIGUSR2 to gpu-screen-recorder");
+            }
+        }
+    }
+
+    /// Stops the active `gpu-screen-recorder` process cleanly (`SIGINT`) so it finalizes the file.
+    pub fn stop_recording(&mut self) {
+        let Some(ref child) = self.recorder_process else {
+            return;
+        };
+        let pid = child.id().to_string();
+        match Command::new("kill").args(["-INT", &pid]).status() {
+            Ok(status) if status.success() => {
+                info!("Sent SIGINT to gpu-screen-recorder");
+                self.recorder_paused = false;
+            }
+            Ok(status) => {
+                warn!(status = %status, "kill -INT gpu-screen-recorder failed");
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to send SIGINT to gpu-screen-recorder");
+            }
+        }
+    }
+
+    /// Handles pointer clicks on the `recorder` desktop widget buttons.
+    /// Returns `true` if a button was clicked, `false` otherwise.
+    pub fn handle_recorder_widget_click(&mut self, pos: (f64, f64)) -> bool {
+        let rec_cfg = self.shell_config.widget.resolve_recorder();
+        if !rec_cfg.enabled {
+            return false;
+        }
+        let shift_x =
+            rec_cfg.offset[0] as f64 + self.widget_recorder_offset.0 + self.widget_recorder_parallax.0;
+        let shift_y =
+            rec_cfg.offset[1] as f64 + self.widget_recorder_offset.1 + self.widget_recorder_parallax.1;
+        let local_pos = (pos.0 - shift_x, pos.1 - shift_y);
+        let Some(hit) = self.widget_ui_runtime.hit_test_panel("widget-recorder", local_pos) else {
+            return false;
+        };
+        match hit.widget_id.as_deref() {
+            Some("recorder:start") => {
+                self.start_recording();
+                true
+            }
+            Some("recorder:pause") => {
+                self.toggle_pause_recording();
+                true
+            }
+            Some("recorder:stop") => {
+                self.stop_recording();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn step_widget_parallax(
+        parallax_val: &mut (f64, f64),
+        enabled: bool,
+        wp: &crate::config::WallpaperParallaxConfig,
+        dx: f64,
+        dy: f64,
+        out_w: f64,
+        out_h: f64,
+    ) {
+        let w_scale = wp.scale.clamp(1.0, 2.0);
+        if !enabled || !wp.enabled || w_scale <= 1.0 {
+            *parallax_val = (0.0, 0.0);
+        } else {
+            let max_wx = ((out_w * (w_scale - 1.0)) / 2.0 - 1.0).max(0.0);
+            let max_wy = ((out_h * (w_scale - 1.0)) / 2.0 - 1.0).max(0.0);
+            parallax_val.0 = (parallax_val.0 - dx * wp.strength).clamp(-max_wx, max_wx);
+            parallax_val.1 = (parallax_val.1 - dy * wp.strength).clamp(-max_wy, max_wy);
+        }
     }
 
     /// Returns top inset in logical pixels for Tiling mode (accounting for the UI top bar if enabled).
@@ -891,8 +1871,8 @@ impl HorizonState {
         }
         target_x = target_x.max(0.0);
 
-        self.camera_velocity = (0.0, 0.0);
         if !self.config.animations.enabled {
+            self.camera_velocity = (0.0, 0.0);
             self.camera_offset = (target_x, 0.0);
             self.camera_target = None;
         } else {
@@ -959,6 +1939,58 @@ impl HorizonState {
         }
     }
 
+    /// Switches focus in Infinite Canvas mode to the best neighbor in `dir` and smoothly centers the camera on it.
+    pub fn focus_canvas_direction(&mut self, dir: crate::layout::FocusDirection) {
+        if self.mode != Mode::Canvas {
+            return;
+        }
+        let candidates: Vec<(usize, (f64, f64))> = self
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                !w.is_closing
+                    && !w
+                        .window
+                        .x11_surface()
+                        .is_some_and(|x| x.is_override_redirect())
+            })
+            .map(|(idx, w)| {
+                let cx = w.current_rect.loc.x + w.current_rect.size.w.max(1.0) / 2.0;
+                let cy = w.current_rect.loc.y + w.current_rect.size.h.max(1.0) / 2.0;
+                (idx, (cx, cy))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+
+        let current = self
+            .active_window_idx
+            .and_then(|active| candidates.iter().find(|&&(idx, _)| idx == active).copied());
+
+        let target_idx = if let Some((cur_idx, cur_center)) = current {
+            crate::layout::pick_canvas_neighbor(&candidates, cur_idx, cur_center, dir)
+        } else {
+            let view_cx =
+                self.camera_offset.0 + (self.output_size.0.max(1) as f64 / 2.0) / self.zoom;
+            let view_cy =
+                self.camera_offset.1 + (self.output_size.1.max(1) as f64 / 2.0) / self.zoom;
+            candidates
+                .iter()
+                .min_by(|(_, a), (_, b)| {
+                    let da = (a.0 - view_cx).hypot(a.1 - view_cy);
+                    let db = (b.0 - view_cx).hypot(b.1 - view_cy);
+                    da.total_cmp(&db)
+                })
+                .map(|&(idx, _)| idx)
+        };
+
+        if let Some(idx) = target_idx {
+            self.focus_camera_on_window(idx);
+        }
+    }
+
     /// Switches between `Mode::Canvas` and `Mode::Tiling` with smooth rect & camera morphing.
     pub fn set_mode(&mut self, new_mode: Mode) {
         if self.mode == new_mode {
@@ -973,6 +2005,7 @@ impl HorizonState {
                 self.dragging_window = None;
                 self.resizing_window = None;
                 self.pending_resize_size = None;
+                self.resize_in_flight = false;
                 self.camera_velocity = (0.0, 0.0);
                 self.zoom_anchor = (
                     self.output_size.0.max(1) as f64 / 2.0,
@@ -1005,6 +2038,11 @@ impl HorizonState {
         for win in &mut self.windows {
             win.anim_start_rect = win.current_rect;
         }
+        if anim_enabled {
+            self.mode_anim = Some((0.0, 0.0));
+        } else {
+            self.mode_anim = None;
+        }
 
         if new_mode == Mode::Tiling {
             self.relayout_tiling(true);
@@ -1019,10 +2057,7 @@ impl HorizonState {
             }
         }
 
-        if anim_enabled {
-            self.mode_anim = Some(0.0);
-        } else {
-            self.mode_anim = None;
+        if !anim_enabled {
             for win in &mut self.windows {
                 if win.is_fullscreen
                     || win
@@ -1226,6 +2261,29 @@ impl HorizonState {
 
     /// Returns `(window_idx, surface_local_pos)` for the topmost manageable window under `screen_pos`.
     pub fn window_under_screen_pos(&self, screen_pos: (f64, f64)) -> Option<(usize, (f64, f64))> {
+        if self.overview.is_open {
+            let (_, poses) = self.overview.compute_layout(
+                &self.windows,
+                self.active_window_idx,
+                self.output_size,
+                self.camera_offset,
+                self.zoom,
+            );
+            for pose in poses {
+                let r = pose.screen_rect;
+                if screen_pos.0 >= r.loc.x
+                    && screen_pos.0 < r.loc.x + r.size.w
+                    && screen_pos.1 >= r.loc.y
+                    && screen_pos.1 < r.loc.y + r.size.h
+                {
+                    return Some((
+                        pose.win_idx,
+                        (screen_pos.0 - r.loc.x, screen_pos.1 - r.loc.y),
+                    ));
+                }
+            }
+            return None;
+        }
         let world = layout::screen_to_world(screen_pos, self.camera_offset, self.zoom);
         for (idx, win) in self.windows.iter().enumerate().rev() {
             if win.is_closing
@@ -1372,6 +2430,7 @@ impl HorizonState {
 
     /// Spawns configured launcher or toggles the built-in UI launcher.
     pub fn spawn_launcher(&mut self) {
+        self.wallpapers.close();
         let cmd = self.config.keybinds.launcher_cmd.trim().to_ascii_lowercase();
         if cmd.is_empty() || matches!(cmd.as_str(), "internal" | "ui" | "horizon-launcher") {
             self.launcher.toggle();
@@ -1379,6 +2438,31 @@ impl HorizonState {
             let line = self.config.keybinds.launcher_cmd.clone();
             self.spawn_shell_command(&line);
         }
+    }
+
+    /// Toggles the wallpaper wheel overlay.
+    pub fn toggle_wallpapers(&mut self) {
+        if self.launcher.is_open {
+            self.launcher.close();
+        }
+        self.wallpapers.toggle(&self.config);
+    }
+
+    /// Applies the currently focused wallpaper by running `set-wallpaper <path>` and closes the wheel.
+    pub fn apply_selected_wallpaper(&mut self) {
+        let Some(path) = self.wallpapers.selected_path() else {
+            self.wallpapers.close();
+            return;
+        };
+        let script = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .map(|h| h.join(".local/bin/set-wallpaper"))
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "set-wallpaper".to_string());
+        info!(wallpaper = %path, "Applying wallpaper");
+        self.spawn_program(&script, &[path]);
+        self.wallpapers.close();
     }
 
     /// Launches a desktop application entry and closes the UI launcher.
@@ -1408,6 +2492,7 @@ impl HorizonState {
         let reply = match req.command {
             IpcCommand::Ping => "pong".to_string(),
             IpcCommand::LauncherToggle => {
+                self.wallpapers.close();
                 self.launcher.toggle();
                 if self.launcher.is_open {
                     "ok: launcher opened".to_string()
@@ -1416,12 +2501,32 @@ impl HorizonState {
                 }
             }
             IpcCommand::LauncherOpen => {
+                self.wallpapers.close();
                 self.launcher.open();
                 "ok: launcher opened".to_string()
             }
             IpcCommand::LauncherClose => {
                 self.launcher.close();
                 "ok: launcher closed".to_string()
+            }
+            IpcCommand::WallpapersToggle => {
+                self.toggle_wallpapers();
+                if self.wallpapers.is_open {
+                    "ok: wallpapers opened".to_string()
+                } else {
+                    "ok: wallpapers closed".to_string()
+                }
+            }
+            IpcCommand::WallpapersOpen => {
+                if self.launcher.is_open {
+                    self.launcher.close();
+                }
+                self.wallpapers.open(&self.config);
+                "ok: wallpapers opened".to_string()
+            }
+            IpcCommand::WallpapersClose => {
+                self.wallpapers.close();
+                "ok: wallpapers closed".to_string()
             }
             IpcCommand::ModeTiling => {
                 self.set_mode(Mode::Tiling);
@@ -1435,9 +2540,48 @@ impl HorizonState {
                 self.toggle_mode();
                 format!("ok: mode {:?}", self.mode)
             }
+            IpcCommand::OverviewToggle => {
+                self.launcher.close();
+                self.wallpapers.close();
+                self.overview.toggle();
+                if self.overview.is_open {
+                    "ok: overview opened".to_string()
+                } else {
+                    "ok: overview closed".to_string()
+                }
+            }
+            IpcCommand::OverviewOpen => {
+                self.launcher.close();
+                self.wallpapers.close();
+                self.overview.open(None);
+                "ok: overview opened".to_string()
+            }
+            IpcCommand::OverviewClose => {
+                self.overview.close();
+                "ok: overview closed".to_string()
+            }
+            IpcCommand::Overview3dToggle => {
+                self.launcher.close();
+                self.wallpapers.close();
+                self.overview.toggle_3d();
+                if self.overview.is_3d {
+                    "ok: overview 3d on".to_string()
+                } else {
+                    "ok: overview 3d off".to_string()
+                }
+            }
+            IpcCommand::Overview2d => {
+                self.launcher.close();
+                self.wallpapers.close();
+                self.overview.open(Some(false));
+                "ok: overview 2d".to_string()
+            }
             IpcCommand::ReloadConfig => match self.config_watcher.reload_now() {
                 Ok(new_cfg) => {
                     self.apply_reloaded_config(new_cfg);
+                    if let Ok(new_shell_cfg) = self.shell_config_watcher.reload_now() {
+                        self.shell_config = new_shell_cfg;
+                    }
                     "ok: config reloaded".to_string()
                 }
                 Err(err) => format!("error: {err}"),
@@ -1513,6 +2657,18 @@ impl HorizonState {
         info!(wallpaper = %wallpaper, "Restoring saved wallpaper");
         self.spawn_program(&script, &[wallpaper, "none".to_string()]);
     }
+    /// Computes the initial Infinite Canvas position for a new window of `size`:
+    /// centered under the cursor in world coordinates, or placed next to an
+    /// existing window if the cursor/window would overlap one.
+    fn new_window_canvas_pos(&self, size: (i32, i32)) -> (f64, f64) {
+        let cursor_world =
+            layout::screen_to_world(self.pointer_location, self.camera_offset, self.zoom);
+        let desired_pos = (
+            cursor_world.0 - size.0.max(1) as f64 / 2.0,
+            cursor_world.1 - size.1.max(1) as f64 / 2.0,
+        );
+        layout::find_non_overlapping_pos(&self.windows, desired_pos, size)
+    }
 }
 
 fn resolve_saved_wallpaper(home: &std::path::Path) -> Option<String> {
@@ -1586,6 +2742,12 @@ impl CompositorHandler for HorizonState {
                 output.enter(surface);
             }
             self.windows[idx].window.on_commit();
+            let is_resizing_this = self
+                .resizing_window
+                .is_some_and(|(r_idx, _, _)| r_idx == idx);
+            if is_resizing_this {
+                self.resize_in_flight = false;
+            }
             let geo_size = self.windows[idx].window.geometry().size;
             if geo_size.w > 0 && geo_size.h > 0 {
                 let new_size = (geo_size.w, geo_size.h);
@@ -1599,6 +2761,12 @@ impl CompositorHandler for HorizonState {
                             Self::sync_x11_geometry(win);
                         }
                     }
+                } else if self.mode == Mode::Tiling
+                    && is_resizing_this
+                    && self.windows[idx].tile_width != new_size.0
+                {
+                    self.windows[idx].tile_width = new_size.0;
+                    self.relayout_tiling(false);
                 }
             }
         }
@@ -1644,8 +2812,7 @@ impl XdgShellHandler for HorizonState {
         }
 
         let window = Window::new_wayland_window(surface);
-        let desired_pos = (self.camera_offset.0 + 40.0, self.camera_offset.1 + 40.0);
-        let pos = layout::find_non_overlapping_pos(&self.windows, desired_pos, DEFAULT_WINDOW_SIZE);
+        let pos = self.new_window_canvas_pos(DEFAULT_WINDOW_SIZE);
         let tile_index = self.windows.len();
 
         self.windows.push(WindowState::new(window, pos, tile_index));
@@ -1684,6 +2851,7 @@ impl XdgShellHandler for HorizonState {
             if resize_idx == idx {
                 self.resizing_window = None;
                 self.pending_resize_size = None;
+                self.resize_in_flight = false;
             } else if resize_idx > idx {
                 self.resizing_window.as_mut().unwrap().0 = resize_idx - 1;
             }
@@ -2021,8 +3189,7 @@ impl XwmHandler for HorizonState {
             if geo.size.w > 0 { geo.size.w } else { DEFAULT_WINDOW_SIZE.0 },
             if geo.size.h > 0 { geo.size.h } else { DEFAULT_WINDOW_SIZE.1 },
         );
-        let desired_pos = (self.camera_offset.0 + 40.0, self.camera_offset.1 + 40.0);
-        let pos = layout::find_non_overlapping_pos(&self.windows, desired_pos, size);
+        let pos = self.new_window_canvas_pos(size);
 
         let _ = window.configure(Rectangle::new(
             (pos.0.round() as i32, pos.1.round() as i32).into(),
@@ -2328,6 +3495,8 @@ type BuildPanelsFn = unsafe extern "C" fn(
     *mut *mut u8,
     *mut usize,
 ) -> bool;
+type BuildWallpaperWheelFn = unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> bool;
+type BuildWidgetsFn = unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> bool;
 type FreeBufferFn = unsafe extern "C" fn(*mut u8, usize);
 
 /// Watches `libhorizon_shell.so` and hot-reloads shell panels without restarting the compositor.
@@ -2429,6 +3598,58 @@ impl ShellReloader {
             }
             let bytes = std::slice::from_raw_parts(out_ptr, out_len);
             let parsed = serde_json::from_slice::<Vec<horizon_ui::UiPanel>>(bytes).ok();
+            free_fn(out_ptr, out_len);
+            parsed
+        }
+    }
+
+    pub fn build_widgets(&self, spec_json: &[u8]) -> Option<Vec<horizon_ui::UiPanel>> {
+        let lib = self.lib.as_ref()?;
+        unsafe {
+            let build_fn: libloading::Symbol<BuildWidgetsFn> =
+                lib.get(b"horizon_shell_build_widgets_json\0").ok()?;
+            let free_fn: libloading::Symbol<FreeBufferFn> =
+                lib.get(b"horizon_shell_free_buffer\0").ok()?;
+
+            let mut out_ptr: *mut u8 = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let ok = build_fn(
+                spec_json.as_ptr(),
+                spec_json.len(),
+                &mut out_ptr,
+                &mut out_len,
+            );
+            if !ok || out_ptr.is_null() || out_len == 0 {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(out_ptr, out_len);
+            let parsed = serde_json::from_slice::<Vec<horizon_ui::UiPanel>>(bytes).ok();
+            free_fn(out_ptr, out_len);
+            parsed
+        }
+    }
+
+    pub fn build_wallpaper_wheel(&self, spec_json: &[u8]) -> Option<horizon_ui::UiPanel> {
+        let lib = self.lib.as_ref()?;
+        unsafe {
+            let build_fn: libloading::Symbol<BuildWallpaperWheelFn> =
+                lib.get(b"horizon_shell_build_wallpaper_wheel_json\0").ok()?;
+            let free_fn: libloading::Symbol<FreeBufferFn> =
+                lib.get(b"horizon_shell_free_buffer\0").ok()?;
+
+            let mut out_ptr: *mut u8 = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let ok = build_fn(
+                spec_json.as_ptr(),
+                spec_json.len(),
+                &mut out_ptr,
+                &mut out_len,
+            );
+            if !ok || out_ptr.is_null() || out_len == 0 {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(out_ptr, out_len);
+            let parsed = serde_json::from_slice::<horizon_ui::UiPanel>(bytes).ok();
             free_fn(out_ptr, out_len);
             parsed
         }

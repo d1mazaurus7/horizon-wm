@@ -1031,6 +1031,7 @@ name = "horizon-shell"
 version = "0.1.0"
 dependencies = [
  "horizon-ui",
+ "serde",
  "serde_json",
 ]
 

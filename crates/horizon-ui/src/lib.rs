@@ -123,6 +123,34 @@ impl UiRuntime {
         hit_test(&self.layouts, pos)
     }
 
+    /// Hit-tests a screen-space pointer position against a specific visible panel by ID.
+    pub fn hit_test_panel(&self, panel_id: &str, pos: (f64, f64)) -> Option<HitResult> {
+        let px = pos.0 as f32;
+        let py = pos.1 as f32;
+        let (_, layout) = self.layouts.iter().rev().find(|(id, _)| id == panel_id)?;
+        if !layout.panel_rect.contains(px, py) {
+            return None;
+        }
+        let widget_id = layout
+            .interactive
+            .iter()
+            .rev()
+            .find(|region| region.rect.contains(px, py))
+            .map(|region| region.id.clone());
+        Some(HitResult {
+            panel_id: panel_id.to_string(),
+            widget_id,
+        })
+    }
+
+    /// Returns the computed screen-space [`Rect`] for the visible panel with `panel_id`.
+    pub fn panel_rect(&self, panel_id: &str) -> Option<Rect> {
+        self.layouts
+            .iter()
+            .find(|(id, _)| id == panel_id)
+            .map(|(_, layout)| layout.panel_rect)
+    }
+
     /// Renders all visible Material 3 panels into offscreen textures with SDF rounded edges and elevation shadow.
     pub fn render(
         &mut self,

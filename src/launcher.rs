@@ -6,9 +6,34 @@ use std::{
 
 use horizon_ui::{Anchor, UiNode, UiPanel, M3Theme};
 
+use crate::shell_config::ResolvedShellStyle;
+
+fn scale_alpha(mut color: [u8; 4], opacity: f32) -> [u8; 4] {
+    color[3] = ((color[3] as f32 / 255.0) * opacity.clamp(0.0, 1.0) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    color
+}
+
+fn lerp_color(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round() as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round() as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round() as u8,
+        (a[3] as f32 + (b[3] as f32 - a[3] as f32) * t).round() as u8,
+    ]
+}
+
 const MAX_VISIBLE_ITEMS: usize = 6;
 const ICON_RENDER_PX: u32 = 38;
 const SEARCH_BAR_HEIGHT: f32 = 56.0;
+const ROW_HEIGHT: f32 = 54.0;
+const ROW_GAP: f32 = 2.0;
+const ROW_STEP: f32 = ROW_HEIGHT + ROW_GAP;
+const CARD_HEIGHT: f32 = 58.0;
+const CARD_GAP: f32 = 6.0;
+const CARD_STEP: f32 = CARD_HEIGHT + CARD_GAP;
 
 #[derive(Debug, Clone, Copy)]
 struct Spring1D {
@@ -40,13 +65,25 @@ impl Spring1D {
         self.vel += impulse;
     }
 
+    fn is_active(&self, settle_disp: f64, settle_vel: f64) -> bool {
+        (self.pos - self.target).abs() >= settle_disp || self.vel.abs() >= settle_vel
+    }
+
     /// Advances the damped harmonic oscillator; returns `true` while still moving.
     fn step(&mut self, dt: f64) -> bool {
-        const STIFFNESS: f64 = 380.0;
-        const DAMPING: f64 = 22.0;
+        self.step_with(dt, 380.0, 22.0, 0.15, 0.5)
+    }
 
+    fn step_with(
+        &mut self,
+        dt: f64,
+        stiffness: f64,
+        damping: f64,
+        settle_disp: f64,
+        settle_vel: f64,
+    ) -> bool {
         let disp = self.pos - self.target;
-        if disp.abs() < 0.15 && self.vel.abs() < 0.5 {
+        if disp.abs() < settle_disp && self.vel.abs() < settle_vel {
             if (self.pos - self.target).abs() > f64::EPSILON || self.vel != 0.0 {
                 self.pos = self.target;
                 self.vel = 0.0;
@@ -59,12 +96,72 @@ impl Spring1D {
         let substeps = 2;
         let sub_dt = (dt / substeps as f64).min(0.02);
         for _ in 0..substeps {
-            let accel = -STIFFNESS * (self.pos - self.target) - DAMPING * self.vel;
+            let accel = -stiffness * (self.pos - self.target) - damping * self.vel;
             self.vel += accel * sub_dt;
             self.pos += self.vel * sub_dt;
         }
         true
     }
+}
+
+/// Built-in `/` launcher command kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind {
+    SearchWeb,
+    Calc,
+    Cmd,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CommandSpec {
+    kind: CommandKind,
+    name: &'static str,
+    prefix: &'static str,
+    subtitle: &'static str,
+    aliases: &'static [&'static str],
+    badge_char: char,
+    color_index: usize,
+}
+
+const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        kind: CommandKind::SearchWeb,
+        name: "search in web",
+        prefix: "/search ",
+        subtitle: "Search the web in default browser (/search <query>)",
+        aliases: &["search", "web", "google", "search in web"],
+        badge_char: 'W',
+        color_index: 1,
+    },
+    CommandSpec {
+        kind: CommandKind::Calc,
+        name: "calc",
+        prefix: "/calc ",
+        subtitle: "Evaluate math expression (/calc <expr>)",
+        aliases: &["calc", "math", "="],
+        badge_char: '=',
+        color_index: 2,
+    },
+    CommandSpec {
+        kind: CommandKind::Cmd,
+        name: "cmd",
+        prefix: "/cmd ",
+        subtitle: "Run shell command (/cmd <command>)",
+        aliases: &["cmd", "exec", "sh", "run"],
+        badge_char: '>',
+        color_index: 3,
+    },
+];
+
+/// Action returned when confirming a launcher item or `/` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LauncherConfirmAction {
+    None,
+    Close,
+    LaunchApp { exec: String, terminal: bool },
+    RunShellCommand(String),
+    OpenUrl(String),
+    CopyText(String),
 }
 
 /// Parsed `.desktop` application entry.
@@ -87,10 +184,14 @@ pub struct LauncherState {
     pub selected_idx: usize,
     apps: Vec<AppEntry>,
     filtered: Vec<usize>,
+    filtered_commands: Vec<usize>,
     icon_index: HashMap<String, (u8, PathBuf)>,
     icon_cache: HashMap<String, Option<(Vec<u8>, u32, u32)>>,
     height_spring: Spring1D,
     gap_spring: Spring1D,
+    selection_spring: Spring1D,
+    scroll_spring: Spring1D,
+    scroll_target: usize,
     scanned: bool,
     revision: u64,
 }
@@ -110,10 +211,14 @@ impl LauncherState {
             selected_idx: 0,
             apps: Vec::new(),
             filtered: Vec::new(),
+            filtered_commands: (0..COMMANDS.len()).collect(),
             icon_index: HashMap::new(),
             icon_cache: HashMap::new(),
             height_spring: Spring1D::new(SEARCH_BAR_HEIGHT as f64),
             gap_spring: Spring1D::new(6.0),
+            selection_spring: Spring1D::new(0.0),
+            scroll_spring: Spring1D::new(0.0),
+            scroll_target: 0,
             scanned: false,
             revision: 0,
         }
@@ -129,10 +234,10 @@ impl LauncherState {
 
     pub fn is_animating(&self) -> bool {
         self.is_visible()
-            && ((self.height_spring.pos - self.height_spring.target).abs() >= 0.15
-                || self.height_spring.vel.abs() >= 0.5
-                || (self.gap_spring.pos - self.gap_spring.target).abs() >= 0.15
-                || self.gap_spring.vel.abs() >= 0.5)
+            && (self.height_spring.is_active(0.15, 0.5)
+                || self.gap_spring.is_active(0.15, 0.5)
+                || self.selection_spring.is_active(0.002, 0.01)
+                || self.scroll_spring.is_active(0.002, 0.01))
     }
 
     pub fn open(&mut self) {
@@ -144,6 +249,9 @@ impl LauncherState {
         self.is_closing = false;
         self.query.clear();
         self.selected_idx = 0;
+        self.scroll_target = 0;
+        self.selection_spring.snap(0.0);
+        self.scroll_spring.snap(0.0);
         self.refilter();
         self.ensure_visible_icons();
         if !was_closing {
@@ -185,6 +293,9 @@ impl LauncherState {
     pub fn push_char(&mut self, ch: char) {
         self.query.push(ch);
         self.selected_idx = 0;
+        self.scroll_target = 0;
+        self.selection_spring.snap(0.0);
+        self.scroll_spring.snap(0.0);
         self.refilter();
         self.ensure_visible_icons();
         self.trigger_search_spring();
@@ -194,6 +305,9 @@ impl LauncherState {
     pub fn pop_char(&mut self) {
         if self.query.pop().is_some() {
             self.selected_idx = 0;
+            self.scroll_target = 0;
+            self.selection_spring.snap(0.0);
+            self.scroll_spring.snap(0.0);
             self.refilter();
             self.ensure_visible_icons();
             self.trigger_search_spring();
@@ -205,6 +319,9 @@ impl LauncherState {
         if !self.query.is_empty() {
             self.query.clear();
             self.selected_idx = 0;
+            self.scroll_target = 0;
+            self.selection_spring.snap(0.0);
+            self.scroll_spring.snap(0.0);
             self.refilter();
             self.ensure_visible_icons();
             self.trigger_search_spring();
@@ -212,38 +329,137 @@ impl LauncherState {
         }
     }
 
+    fn current_item_count(&self) -> usize {
+        if self.is_command_mode() {
+            if self.parse_active_command().is_some() {
+                1
+            } else {
+                self.filtered_commands.len()
+            }
+        } else {
+            self.filtered.len()
+        }
+    }
+
     pub fn move_selection(&mut self, delta: isize) {
-        if self.filtered.is_empty() {
+        let len = self.current_item_count();
+        if len == 0 {
             self.selected_idx = 0;
+            self.scroll_target = 0;
+            self.selection_spring.snap(0.0);
+            self.scroll_spring.snap(0.0);
             return;
         }
-        let len = self.filtered.len() as isize;
-        let next = (self.selected_idx as isize + delta).rem_euclid(len) as usize;
+        let next = (self.selected_idx as isize + delta).rem_euclid(len as isize) as usize;
         if next != self.selected_idx {
+            let wrapped = (delta > 0 && next < self.selected_idx) || (delta < 0 && next > self.selected_idx);
             self.selected_idx = next;
+            if next < self.scroll_target {
+                self.scroll_target = next;
+            } else if next >= self.scroll_target + MAX_VISIBLE_ITEMS {
+                self.scroll_target = next - MAX_VISIBLE_ITEMS + 1;
+            }
+            self.selection_spring.set_target(self.selected_idx as f64);
+            self.scroll_spring.set_target(self.scroll_target as f64);
+            if !wrapped {
+                self.selection_spring.kick((delta.signum() as f64) * 2.5);
+            }
             self.ensure_visible_icons();
             self.revision = self.revision.wrapping_add(1);
         }
     }
 
-    pub fn select_visible(&mut self, vis_idx: usize) {
-        let target = self.scroll_offset() + vis_idx;
-        if target < self.filtered.len() && target != self.selected_idx {
-            self.selected_idx = target;
+    pub fn select_visible(&mut self, idx: usize) {
+        let len = self.current_item_count();
+        if idx < len && idx != self.selected_idx {
+            self.selected_idx = idx;
+            if idx < self.scroll_target {
+                self.scroll_target = idx;
+            } else if idx >= self.scroll_target + MAX_VISIBLE_ITEMS {
+                self.scroll_target = idx - MAX_VISIBLE_ITEMS + 1;
+            }
+            self.selection_spring.set_target(self.selected_idx as f64);
+            self.scroll_spring.set_target(self.scroll_target as f64);
+            self.ensure_visible_icons();
             self.revision = self.revision.wrapping_add(1);
         }
     }
 
-    pub fn selected_app(&self) -> Option<&AppEntry> {
-        self.filtered
-            .get(self.selected_idx)
-            .and_then(|&idx| self.apps.get(idx))
+    pub fn confirm_selected(&mut self) -> LauncherConfirmAction {
+        if self.is_command_mode() {
+            if let Some((spec, arg)) = self.parse_active_command() {
+                let arg = arg.trim();
+                return match spec.kind {
+                    CommandKind::SearchWeb => {
+                        if arg.is_empty() {
+                            LauncherConfirmAction::None
+                        } else {
+                            let url = format!(
+                                "https://www.google.com/search?q={}",
+                                url_encode(arg)
+                            );
+                            LauncherConfirmAction::OpenUrl(url)
+                        }
+                    }
+                    CommandKind::Cmd => {
+                        if arg.is_empty() {
+                            LauncherConfirmAction::None
+                        } else {
+                            LauncherConfirmAction::RunShellCommand(arg.to_string())
+                        }
+                    }
+                    CommandKind::Calc => {
+                        if arg.is_empty() {
+                            LauncherConfirmAction::None
+                        } else if let Ok(val) = eval_math_expr(arg) {
+                            LauncherConfirmAction::CopyText(format_calc_result(val))
+                        } else {
+                            LauncherConfirmAction::None
+                        }
+                    }
+                };
+            }
+
+            if let Some(&cmd_idx) = self.filtered_commands.get(self.selected_idx) {
+                let spec = COMMANDS[cmd_idx];
+                self.query = spec.prefix.to_string();
+                self.selected_idx = 0;
+                self.scroll_target = 0;
+                self.selection_spring.snap(0.0);
+                self.scroll_spring.snap(0.0);
+                self.refilter();
+                self.trigger_search_spring();
+                self.revision = self.revision.wrapping_add(1);
+                return LauncherConfirmAction::None;
+            }
+            return LauncherConfirmAction::Close;
+        }
+
+        if let Some(app) = self.selected_app() {
+            LauncherConfirmAction::LaunchApp {
+                exec: app.exec.clone(),
+                terminal: app.terminal,
+            }
+        } else {
+            LauncherConfirmAction::Close
+        }
     }
 
-    pub fn visible_app(&self, vis_idx: usize) -> Option<&AppEntry> {
-        let start = self.scroll_offset();
+    pub fn confirm_visible(&mut self, idx: usize) -> LauncherConfirmAction {
+        let len = self.current_item_count();
+        if idx >= len {
+            return LauncherConfirmAction::None;
+        }
+        self.selected_idx = idx;
+        self.confirm_selected()
+    }
+
+    pub fn selected_app(&self) -> Option<&AppEntry> {
+        if self.is_command_mode() {
+            return None;
+        }
         self.filtered
-            .get(start + vis_idx)
+            .get(self.selected_idx)
             .and_then(|&idx| self.apps.get(idx))
     }
 
@@ -257,6 +473,9 @@ impl LauncherState {
                 self.is_closing = false;
                 self.query.clear();
                 self.selected_idx = 0;
+                self.scroll_target = 0;
+                self.selection_spring.snap(0.0);
+                self.scroll_spring.snap(0.0);
                 self.height_spring.snap(SEARCH_BAR_HEIGHT as f64);
                 self.gap_spring.snap(12.0);
                 self.revision = self.revision.wrapping_add(1);
@@ -264,9 +483,13 @@ impl LauncherState {
             }
             let target_h = self.target_panel_height() as f64;
             let changed = (self.height_spring.pos - target_h).abs() > 0.1
-                || (self.gap_spring.pos - 6.0).abs() > 0.1;
+                || (self.gap_spring.pos - 6.0).abs() > 0.1
+                || (self.selection_spring.pos - self.selected_idx as f64).abs() > 0.01
+                || (self.scroll_spring.pos - self.scroll_target as f64).abs() > 0.01;
             self.height_spring.snap(target_h);
             self.gap_spring.snap(6.0);
+            self.selection_spring.snap(self.selected_idx as f64);
+            self.scroll_spring.snap(self.scroll_target as f64);
             if changed {
                 self.revision = self.revision.wrapping_add(1);
             }
@@ -275,37 +498,55 @@ impl LauncherState {
 
         let moved_h = self.height_spring.step(dt);
         let moved_g = self.gap_spring.step(dt);
+        let moved_sel = self.selection_spring.step_with(dt, 340.0, 20.0, 0.002, 0.01);
+        let moved_scr = self.scroll_spring.step_with(dt, 320.0, 21.0, 0.002, 0.01);
         if self.is_closing && self.height_spring.pos <= SEARCH_BAR_HEIGHT as f64 + 1.0 {
             self.is_closing = false;
             self.query.clear();
             self.selected_idx = 0;
+            self.scroll_target = 0;
+            self.selection_spring.snap(0.0);
+            self.scroll_spring.snap(0.0);
             self.height_spring.snap(SEARCH_BAR_HEIGHT as f64);
             self.gap_spring.snap(12.0);
             self.revision = self.revision.wrapping_add(1);
             return;
         }
-        if moved_h || moved_g {
+        if moved_h || moved_g || moved_sel || moved_scr {
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+
+    fn is_command_mode(&self) -> bool {
+        self.query.starts_with('/')
     }
 
     fn is_search_mode(&self) -> bool {
         !self.query.trim().is_empty()
     }
 
+    fn parse_active_command(&self) -> Option<(CommandSpec, &str)> {
+        let rest = self.query.strip_prefix('/')?;
+        let (cmd_word, arg) = rest.split_once(char::is_whitespace)?;
+        let lower = cmd_word.to_ascii_lowercase();
+        let spec = COMMANDS
+            .iter()
+            .find(|c| c.aliases.iter().any(|a| *a == lower))?;
+        Some((*spec, arg))
+    }
+
     fn target_panel_height(&self) -> f32 {
-        let visible_count = self.filtered.len().min(MAX_VISIBLE_ITEMS);
+        let visible_count = self.current_item_count().min(MAX_VISIBLE_ITEMS);
         if self.is_search_mode() {
-            let card_h = 58.0;
-            let gap = 6.0;
             let count = visible_count.max(1);
-            let cards_h = count as f32 * card_h + (count.saturating_sub(1)) as f32 * gap;
-            SEARCH_BAR_HEIGHT + gap + cards_h
+            let cards_h = count as f32 * CARD_HEIGHT + (count.saturating_sub(1)) as f32 * CARD_GAP;
+            SEARCH_BAR_HEIGHT + CARD_GAP + cards_h
         } else {
             let rows_h = if self.filtered.is_empty() {
-                54.0
+                ROW_HEIGHT
             } else {
-                visible_count as f32 * 54.0 + (visible_count.saturating_sub(1)) as f32 * 2.0
+                visible_count as f32 * ROW_HEIGHT
+                    + (visible_count.saturating_sub(1)) as f32 * ROW_GAP
             };
             SEARCH_BAR_HEIGHT + 6.0 + 24.0 + rows_h
         }
@@ -318,15 +559,35 @@ impl LauncherState {
         self.gap_spring.kick(120.0);
     }
 
-    fn scroll_offset(&self) -> usize {
-        if self.selected_idx >= MAX_VISIBLE_ITEMS {
-            self.selected_idx - MAX_VISIBLE_ITEMS + 1
-        } else {
-            0
-        }
-    }
-
     fn refilter(&mut self) {
+        if self.is_command_mode() {
+            let rest = self.query.strip_prefix('/').unwrap_or("").trim().to_ascii_lowercase();
+            if rest.is_empty() {
+                self.filtered_commands = (0..COMMANDS.len()).collect();
+            } else if let Some((spec, _)) = self.parse_active_command() {
+                self.filtered_commands = COMMANDS
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.kind == spec.kind)
+                    .map(|(i, _)| i)
+                    .collect();
+            } else {
+                self.filtered_commands = COMMANDS
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| {
+                        c.name.contains(&rest)
+                            || c.aliases.iter().any(|a| a.starts_with(&rest))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+            }
+            if self.selected_idx >= self.current_item_count() {
+                self.selected_idx = 0;
+            }
+            return;
+        }
+
         let q = self.query.trim().to_ascii_lowercase();
         if q.is_empty() {
             self.filtered = (0..self.apps.len()).collect();
@@ -352,12 +613,20 @@ impl LauncherState {
     }
 
     fn ensure_visible_icons(&mut self) {
-        let start = self.scroll_offset();
+        if self.is_command_mode() {
+            return;
+        }
+        let min_start = (self.scroll_spring.pos.floor() as isize)
+            .min(self.scroll_target as isize)
+            .max(0) as usize;
+        let max_end = (self.scroll_spring.pos.ceil() as usize)
+            .max(self.scroll_target)
+            .saturating_add(MAX_VISIBLE_ITEMS + 2);
         let icon_names: Vec<String> = self
             .filtered
             .iter()
-            .skip(start)
-            .take(MAX_VISIBLE_ITEMS)
+            .skip(min_start)
+            .take(max_end.saturating_sub(min_start))
             .filter_map(|&idx| self.apps.get(idx)?.icon_name.clone())
             .collect();
 
@@ -382,7 +651,9 @@ impl LauncherState {
     }
 
     /// Builds the centered Material Design 3 Search View launcher panel.
-    pub fn build_panel(&self, theme: &M3Theme) -> UiPanel {
+    pub fn build_panel(&self, theme: &M3Theme, style: &ResolvedShellStyle) -> UiPanel {
+        let opacity = style.opacity.clamp(0.0, 1.0);
+        let corner_radius = style.corner_radius.max(0.0);
         let search_line = if self.query.is_empty() {
             "Search applications...".to_string()
         } else {
@@ -398,8 +669,8 @@ impl LauncherState {
             .padding_x(18.0)
             .padding_y(16.0)
             .gap(14.0)
-            .corner_radius(28.0)
-            .bg_color(theme.surface_container_high)
+            .corner_radius(corner_radius)
+            .bg_color(scale_alpha(theme.surface_container_high, opacity))
             .border_color([0, 0, 0, 0])
             .child(
                 UiNode::text("←")
@@ -420,7 +691,6 @@ impl LauncherState {
                     .interactive_id("clear"),
             );
 
-        let start = self.scroll_offset();
         let tonal_palette = [
             theme.surface_container_highest,
             theme.primary_container,
@@ -435,14 +705,164 @@ impl LauncherState {
             .gap(if self.is_search_mode() { animated_gap } else { 6.0 })
             .child(search_bar);
 
-        if self.is_search_mode() {
+        if self.is_command_mode() {
+            if let Some((spec, arg)) = self.parse_active_command() {
+                let arg_trimmed = arg.trim();
+                let (title, subtitle) = match spec.kind {
+                    CommandKind::SearchWeb => {
+                        if arg_trimmed.is_empty() {
+                            (
+                                "search in web".to_string(),
+                                "Type query and press Enter to search in browser".to_string(),
+                            )
+                        } else {
+                            (
+                                format!("search in web: {}", truncate_str(arg_trimmed, 26)),
+                                "Press Enter to open Google search".to_string(),
+                            )
+                        }
+                    }
+                    CommandKind::Calc => {
+                        if arg_trimmed.is_empty() {
+                            (
+                                "calc".to_string(),
+                                "Type math expression (e.g. 2 + 2 * 5)".to_string(),
+                            )
+                        } else {
+                            match eval_math_expr(arg_trimmed) {
+                                Ok(val) => (
+                                    format!("= {}", format_calc_result(val)),
+                                    format!("{}  •  Press Enter to copy", truncate_str(arg_trimmed, 30)),
+                                ),
+                                Err(_) => (
+                                    format!("calc: {}", truncate_str(arg_trimmed, 30)),
+                                    "Enter a valid math expression".to_string(),
+                                ),
+                            }
+                        }
+                    }
+                    CommandKind::Cmd => {
+                        if arg_trimmed.is_empty() {
+                            (
+                                "cmd".to_string(),
+                                "Type shell command and press Enter to run".to_string(),
+                            )
+                        } else {
+                            (
+                                format!("$ {}", truncate_str(arg_trimmed, 34)),
+                                "Press Enter to run shell command".to_string(),
+                            )
+                        }
+                    }
+                };
+
+                let icon_color = theme.primary_container;
+                let text_col = UiNode::column()
+                    .gap(2.0)
+                    .child(
+                        UiNode::text(title)
+                            .font_size(14.5)
+                            .color(theme.on_secondary_container),
+                    )
+                    .child(
+                        UiNode::text(subtitle)
+                            .font_size(12.0)
+                            .color(theme.on_secondary_container),
+                    );
+
+                let card = UiNode::card()
+                    .padding_x(14.0)
+                    .padding_y(10.0)
+                    .gap(14.0)
+                    .corner_radius(corner_radius)
+                    .bg_color(scale_alpha(theme.secondary_container, opacity))
+                    .border_color([0, 0, 0, 0])
+                    .interactive_id("app:0")
+                    .child(UiNode::icon(38.0, spec.badge_char, icon_color))
+                    .child(text_col);
+
+                root_col = root_col.child(card);
+            } else if self.filtered_commands.is_empty() {
+                root_col = root_col.child(
+                    UiNode::card()
+                        .padding_x(16.0)
+                        .padding_y(18.0)
+                        .corner_radius(corner_radius)
+                        .bg_color(scale_alpha(theme.surface_container_high, opacity))
+                        .border_color([0, 0, 0, 0])
+                        .child(
+                            UiNode::text("No matching commands")
+                                .font_size(14.0)
+                                .color(theme.on_surface_variant),
+                        ),
+                );
+            } else {
+                let count = self.filtered_commands.len().min(MAX_VISIBLE_ITEMS).max(1);
+                let viewport_h =
+                    count as f32 * CARD_HEIGHT + (count.saturating_sub(1)) as f32 * CARD_GAP;
+                let mut scroll = UiNode::scroll_area(viewport_h)
+                    .padding_x(0.0)
+                    .padding_y(0.0)
+                    .gap(CARD_GAP)
+                    .scroll_y((self.scroll_spring.pos as f32) * CARD_STEP);
+
+                for (vis_idx, &cmd_idx) in self.filtered_commands.iter().enumerate() {
+                    let spec = COMMANDS[cmd_idx];
+                    let weight =
+                        (1.0 - (vis_idx as f64 - self.selection_spring.pos).abs()).clamp(0.0, 1.0)
+                            as f32;
+                    let bg_color =
+                        lerp_color(theme.surface_container_high, theme.secondary_container, weight);
+                    let title_color =
+                        lerp_color(theme.on_surface, theme.on_secondary_container, weight);
+                    let sub_color = lerp_color(
+                        theme.on_surface_variant,
+                        theme.on_secondary_container,
+                        weight,
+                    );
+                    let icon_color = lerp_color(
+                        tonal_palette[spec.color_index % tonal_palette.len()],
+                        theme.primary_container,
+                        weight,
+                    );
+
+                    let text_col = UiNode::column()
+                        .gap(2.0)
+                        .child(
+                            UiNode::text(spec.name)
+                                .font_size(14.5)
+                                .color(title_color),
+                        )
+                        .child(
+                            UiNode::text(spec.subtitle)
+                                .font_size(12.0)
+                                .color(sub_color),
+                        );
+
+                    let card = UiNode::card()
+                        .padding_x(14.0)
+                        .padding_y(10.0)
+                        .gap(14.0)
+                        .corner_radius(corner_radius)
+                        .bg_color(scale_alpha(bg_color, opacity))
+                        .border_color([0, 0, 0, 0])
+                        .interactive_id(format!("app:{vis_idx}"))
+                        .child(UiNode::icon(38.0, spec.badge_char, icon_color))
+                        .child(text_col);
+
+                    scroll = scroll.child(card);
+                }
+
+                root_col = root_col.child(scroll);
+            }
+        } else if self.is_search_mode() {
             if self.filtered.is_empty() {
                 root_col = root_col.child(
                     UiNode::card()
                         .padding_x(16.0)
                         .padding_y(18.0)
-                        .corner_radius(18.0)
-                        .bg_color(theme.surface_container_high)
+                        .corner_radius(corner_radius)
+                        .bg_color(scale_alpha(theme.surface_container_high, opacity))
                         .border_color([0, 0, 0, 0])
                         .child(
                             UiNode::text("No matching applications")
@@ -451,31 +871,35 @@ impl LauncherState {
                         ),
                 );
             } else {
-                for (vis_idx, &app_idx) in self
-                    .filtered
-                    .iter()
-                    .skip(start)
-                    .take(MAX_VISIBLE_ITEMS)
-                    .enumerate()
-                {
-                    let app = &self.apps[app_idx];
-                    let is_selected = start + vis_idx == self.selected_idx;
+                let count = self.filtered.len().min(MAX_VISIBLE_ITEMS).max(1);
+                let viewport_h =
+                    count as f32 * CARD_HEIGHT + (count.saturating_sub(1)) as f32 * CARD_GAP;
+                let mut scroll = UiNode::scroll_area(viewport_h)
+                    .padding_x(0.0)
+                    .padding_y(0.0)
+                    .gap(CARD_GAP)
+                    .scroll_y((self.scroll_spring.pos as f32) * CARD_STEP);
 
-                    let (bg_color, title_color, sub_color, icon_color) = if is_selected {
-                        (
-                            theme.secondary_container,
-                            theme.on_secondary_container,
-                            theme.on_secondary_container,
-                            theme.primary_container,
-                        )
-                    } else {
-                        (
-                            theme.surface_container_high,
-                            theme.on_surface,
-                            theme.on_surface_variant,
-                            tonal_palette[app.color_index % tonal_palette.len()],
-                        )
-                    };
+                for (vis_idx, &app_idx) in self.filtered.iter().enumerate() {
+                    let app = &self.apps[app_idx];
+                    let weight =
+                        (1.0 - (vis_idx as f64 - self.selection_spring.pos).abs()).clamp(0.0, 1.0)
+                            as f32;
+
+                    let bg_color =
+                        lerp_color(theme.surface_container_high, theme.secondary_container, weight);
+                    let title_color =
+                        lerp_color(theme.on_surface, theme.on_secondary_container, weight);
+                    let sub_color = lerp_color(
+                        theme.on_surface_variant,
+                        theme.on_secondary_container,
+                        weight,
+                    );
+                    let icon_color = lerp_color(
+                        tonal_palette[app.color_index % tonal_palette.len()],
+                        theme.primary_container,
+                        weight,
+                    );
 
                     let text_col = UiNode::column()
                         .gap(2.0)
@@ -494,24 +918,43 @@ impl LauncherState {
                         .padding_x(14.0)
                         .padding_y(10.0)
                         .gap(14.0)
-                        .corner_radius(18.0)
-                        .bg_color(bg_color)
+                        .corner_radius(corner_radius)
+                        .bg_color(scale_alpha(bg_color, opacity))
                         .border_color([0, 0, 0, 0])
                         .interactive_id(format!("app:{vis_idx}"))
                         .child(self.make_app_icon(app, icon_color))
                         .child(text_col);
 
-                    root_col = root_col.child(card);
+                    scroll = scroll.child(card);
                 }
+
+                root_col = root_col.child(scroll);
             }
         } else {
-            let mut results_col = UiNode::column()
+            let visible_count = self.filtered.len().min(MAX_VISIBLE_ITEMS);
+            let rows_h = if self.filtered.is_empty() {
+                ROW_HEIGHT
+            } else {
+                visible_count as f32 * ROW_HEIGHT
+                    + (visible_count.saturating_sub(1)) as f32 * ROW_GAP
+            };
+            let mut results_scroll = UiNode::scroll_area(rows_h + 4.0)
                 .padding_x(4.0)
                 .padding_y(2.0)
-                .gap(2.0);
+                .gap(ROW_GAP)
+                .scroll_y((self.scroll_spring.pos as f32) * ROW_STEP);
+
+            if !self.filtered.is_empty() {
+                results_scroll = results_scroll.highlight(
+                    (self.selection_spring.pos as f32) * ROW_STEP,
+                    ROW_HEIGHT,
+                    14.0,
+                    theme.secondary_container,
+                );
+            }
 
             if self.filtered.is_empty() {
-                results_col = results_col.child(
+                results_scroll = results_scroll.child(
                     UiNode::card()
                         .padding_x(14.0)
                         .padding_y(16.0)
@@ -525,31 +968,24 @@ impl LauncherState {
                         ),
                 );
             } else {
-                for (vis_idx, &app_idx) in self
-                    .filtered
-                    .iter()
-                    .skip(start)
-                    .take(MAX_VISIBLE_ITEMS)
-                    .enumerate()
-                {
+                for (vis_idx, &app_idx) in self.filtered.iter().enumerate() {
                     let app = &self.apps[app_idx];
-                    let is_selected = start + vis_idx == self.selected_idx;
+                    let weight =
+                        (1.0 - (vis_idx as f64 - self.selection_spring.pos).abs()).clamp(0.0, 1.0)
+                            as f32;
 
-                    let (bg_color, title_color, sub_color, icon_color) = if is_selected {
-                        (
-                            theme.secondary_container,
-                            theme.on_secondary_container,
-                            theme.on_secondary_container,
-                            theme.primary_container,
-                        )
-                    } else {
-                        (
-                            [0, 0, 0, 0],
-                            theme.on_surface,
-                            theme.on_surface_variant,
-                            tonal_palette[app.color_index % tonal_palette.len()],
-                        )
-                    };
+                    let title_color =
+                        lerp_color(theme.on_surface, theme.on_secondary_container, weight);
+                    let sub_color = lerp_color(
+                        theme.on_surface_variant,
+                        theme.on_secondary_container,
+                        weight,
+                    );
+                    let icon_color = lerp_color(
+                        tonal_palette[app.color_index % tonal_palette.len()],
+                        theme.primary_container,
+                        weight,
+                    );
 
                     let text_col = UiNode::column()
                         .gap(2.0)
@@ -569,13 +1005,13 @@ impl LauncherState {
                         .padding_y(8.0)
                         .gap(14.0)
                         .corner_radius(14.0)
-                        .bg_color(bg_color)
+                        .bg_color([0, 0, 0, 0])
                         .border_color([0, 0, 0, 0])
                         .interactive_id(format!("app:{vis_idx}"))
                         .child(self.make_app_icon(app, icon_color))
                         .child(text_col);
 
-                    results_col = results_col.child(row_card);
+                    results_scroll = results_scroll.child(row_card);
                 }
             }
 
@@ -583,10 +1019,10 @@ impl LauncherState {
                 .padding_x(8.0)
                 .padding_y(10.0)
                 .gap(0.0)
-                .corner_radius(20.0)
-                .bg_color(theme.surface_container_high)
+                .corner_radius(corner_radius)
+                .bg_color(scale_alpha(theme.surface_container_high, opacity))
                 .border_color([0, 0, 0, 0])
-                .child(results_col);
+                .child(results_scroll);
 
             root_col = root_col.child(results_card);
         }
@@ -973,4 +1409,235 @@ fn resample_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec
         }
     }
     dst
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn format_calc_result(val: f64) -> String {
+    if (val - val.round()).abs() < 1e-10 && val.abs() < 1e15 {
+        format!("{}", val.round() as i64)
+    } else {
+        let s = format!("{:.8}", val);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn eval_math_expr(input: &str) -> Result<f64, ()> {
+    let bytes = input.as_bytes();
+    let mut pos = 0;
+    let val = parse_add_sub(bytes, &mut pos)?;
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() || !val.is_finite() {
+        return Err(());
+    }
+    Ok(val)
+}
+
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn parse_add_sub(bytes: &[u8], pos: &mut usize) -> Result<f64, ()> {
+    let mut left = parse_mul_div(bytes, pos)?;
+    loop {
+        skip_ws(bytes, pos);
+        if *pos >= bytes.len() {
+            break;
+        }
+        match bytes[*pos] {
+            b'+' => {
+                *pos += 1;
+                left += parse_mul_div(bytes, pos)?;
+            }
+            b'-' => {
+                *pos += 1;
+                left -= parse_mul_div(bytes, pos)?;
+            }
+            _ => break,
+        }
+    }
+    Ok(left)
+}
+
+fn parse_mul_div(bytes: &[u8], pos: &mut usize) -> Result<f64, ()> {
+    let mut left = parse_pow(bytes, pos)?;
+    loop {
+        skip_ws(bytes, pos);
+        if *pos >= bytes.len() {
+            break;
+        }
+        match bytes[*pos] {
+            b'*' => {
+                *pos += 1;
+                left *= parse_pow(bytes, pos)?;
+            }
+            b'/' => {
+                *pos += 1;
+                let rhs = parse_pow(bytes, pos)?;
+                if rhs == 0.0 {
+                    return Err(());
+                }
+                left /= rhs;
+            }
+            b'%' => {
+                *pos += 1;
+                let rhs = parse_pow(bytes, pos)?;
+                if rhs == 0.0 {
+                    return Err(());
+                }
+                left %= rhs;
+            }
+            _ => break,
+        }
+    }
+    Ok(left)
+}
+
+fn parse_pow(bytes: &[u8], pos: &mut usize) -> Result<f64, ()> {
+    let base = parse_unary(bytes, pos)?;
+    skip_ws(bytes, pos);
+    if *pos < bytes.len() && bytes[*pos] == b'^' {
+        *pos += 1;
+        let exp = parse_pow(bytes, pos)?;
+        return Ok(base.powf(exp));
+    }
+    Ok(base)
+}
+
+fn parse_unary(bytes: &[u8], pos: &mut usize) -> Result<f64, ()> {
+    skip_ws(bytes, pos);
+    if *pos >= bytes.len() {
+        return Err(());
+    }
+    match bytes[*pos] {
+        b'+' => {
+            *pos += 1;
+            parse_unary(bytes, pos)
+        }
+        b'-' => {
+            *pos += 1;
+            Ok(-parse_unary(bytes, pos)?)
+        }
+        _ => parse_primary(bytes, pos),
+    }
+}
+
+fn parse_primary(bytes: &[u8], pos: &mut usize) -> Result<f64, ()> {
+    skip_ws(bytes, pos);
+    if *pos >= bytes.len() {
+        return Err(());
+    }
+    if bytes[*pos] == b'(' {
+        *pos += 1;
+        let val = parse_add_sub(bytes, pos)?;
+        skip_ws(bytes, pos);
+        if *pos >= bytes.len() || bytes[*pos] != b')' {
+            return Err(());
+        }
+        *pos += 1;
+        return Ok(val);
+    }
+
+    let start = *pos;
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        if b.is_ascii_digit() {
+            saw_digit = true;
+            *pos += 1;
+        } else if b == b'.' && !saw_dot {
+            saw_dot = true;
+            *pos += 1;
+        } else {
+            break;
+        }
+    }
+    if saw_digit {
+        let s = std::str::from_utf8(&bytes[start..*pos]).map_err(|_| ())?;
+        return s.parse::<f64>().map_err(|_| ());
+    }
+
+    // Named constants / functions
+    let ident_start = *pos;
+    while *pos < bytes.len() && bytes[*pos].is_ascii_alphabetic() {
+        *pos += 1;
+    }
+    if *pos > ident_start {
+        let ident = std::str::from_utf8(&bytes[ident_start..*pos])
+            .map_err(|_| ())?
+            .to_ascii_lowercase();
+        if ident == "pi" {
+            return Ok(std::f64::consts::PI);
+        } else if ident == "e" {
+            return Ok(std::f64::consts::E);
+        } else if ident == "sqrt" {
+            skip_ws(bytes, pos);
+            if *pos < bytes.len() && bytes[*pos] == b'(' {
+                *pos += 1;
+                let arg = parse_add_sub(bytes, pos)?;
+                skip_ws(bytes, pos);
+                if *pos >= bytes.len() || bytes[*pos] != b')' || arg < 0.0 {
+                    return Err(());
+                }
+                *pos += 1;
+                return Ok(arg.sqrt());
+            }
+        }
+    }
+    Err(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calc_evaluates_expressions() {
+        assert_eq!(eval_math_expr("2 + 2 * 5").unwrap(), 12.0);
+        assert_eq!(eval_math_expr("(2 + 2) * 5").unwrap(), 20.0);
+        assert_eq!(eval_math_expr("-3 + 10 / 2").unwrap(), 2.0);
+        assert_eq!(eval_math_expr("2 ^ 3 ^ 2").unwrap(), 512.0);
+        assert_eq!(eval_math_expr("sqrt(16) + 1").unwrap(), 5.0);
+        assert!(eval_math_expr("1 / 0").is_err());
+    }
+
+    #[test]
+    fn slash_commands_filter_and_confirm() {
+        let mut st = LauncherState::new();
+        st.is_open = true;
+        st.push_char('/');
+        assert_eq!(st.filtered_commands.len(), 3);
+        assert_eq!(COMMANDS[st.filtered_commands[0]].name, "search in web");
+        assert_eq!(COMMANDS[st.filtered_commands[1]].name, "calc");
+        assert_eq!(COMMANDS[st.filtered_commands[2]].name, "cmd");
+
+        // Confirming `search in web` autocompletes `/search `
+        assert_eq!(st.confirm_selected(), LauncherConfirmAction::None);
+        assert_eq!(st.query, "/search ");
+
+        for ch in "rust wayland".chars() {
+            st.push_char(ch);
+        }
+        assert_eq!(
+            st.confirm_selected(),
+            LauncherConfirmAction::OpenUrl(
+                "https://www.google.com/search?q=rust+wayland".to_string()
+            )
+        );
+    }
 }

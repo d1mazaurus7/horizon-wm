@@ -15,9 +15,17 @@ pub enum IpcCommand {
     LauncherToggle,
     LauncherOpen,
     LauncherClose,
+    WallpapersToggle,
+    WallpapersOpen,
+    WallpapersClose,
     ModeTiling,
     ModeCanvas,
     ModeToggle,
+    OverviewToggle,
+    OverviewOpen,
+    OverviewClose,
+    Overview3dToggle,
+    Overview2d,
     ReloadConfig,
     Spawn(String),
     Ping,
@@ -122,6 +130,14 @@ fn parse_command(raw: &str) -> Option<IpcCommand> {
             "close" | "hide" => Some(IpcCommand::LauncherClose),
             _ => None,
         },
+        "wallpapers" | "wallpaper" | "spawn-wallpapers" | "spawn_wallpapers" => {
+            match rest.to_ascii_lowercase().as_str() {
+                "" | "toggle" => Some(IpcCommand::WallpapersToggle),
+                "open" | "show" => Some(IpcCommand::WallpapersOpen),
+                "close" | "hide" => Some(IpcCommand::WallpapersClose),
+                _ => None,
+            }
+        }
         "mode" => match rest.to_ascii_lowercase().as_str() {
             "tiling" => Some(IpcCommand::ModeTiling),
             "canvas" => Some(IpcCommand::ModeCanvas),
@@ -131,6 +147,18 @@ fn parse_command(raw: &str) -> Option<IpcCommand> {
         "change-mode-tiling" | "change_mode_tiling" => Some(IpcCommand::ModeTiling),
         "change-mode-canvas" | "change_mode_canvas" => Some(IpcCommand::ModeCanvas),
         "change-mode-toggle" | "change_mode_toggle" => Some(IpcCommand::ModeToggle),
+        "overview" | "spawn-overview" | "spawn_overview" => match rest.to_ascii_lowercase().as_str() {
+            "" | "toggle" => Some(IpcCommand::OverviewToggle),
+            "open" | "show" => Some(IpcCommand::OverviewOpen),
+            "close" | "hide" => Some(IpcCommand::OverviewClose),
+            "3d" | "3d-toggle" | "3d_toggle" | "toggle-3d" | "toggle_3d" => {
+                Some(IpcCommand::Overview3dToggle)
+            }
+            "2d" => Some(IpcCommand::Overview2d),
+            _ => None,
+        },
+        "overview-toggle" | "overview_toggle" => Some(IpcCommand::OverviewToggle),
+        "overview-3d" | "overview_3d" => Some(IpcCommand::Overview3dToggle),
         "reload-config" | "reload_config" | "reload" => Some(IpcCommand::ReloadConfig),
         "spawn" if !rest.is_empty() => Some(IpcCommand::Spawn(rest.to_string())),
         _ => None,
@@ -149,5 +177,17 @@ mod tests {
         assert!(matches!(parse_command("mode tiling"), Some(IpcCommand::ModeTiling)));
         assert!(matches!(parse_command("mode canvas"), Some(IpcCommand::ModeCanvas)));
         assert!(matches!(parse_command("mode toggle"), Some(IpcCommand::ModeToggle)));
+        assert!(matches!(parse_command("wallpapers"), Some(IpcCommand::WallpapersToggle)));
+        assert!(matches!(parse_command("wallpapers open"), Some(IpcCommand::WallpapersOpen)));
+        assert!(matches!(parse_command("wallpapers close"), Some(IpcCommand::WallpapersClose)));
+        assert!(matches!(parse_command("spawn-wallpapers"), Some(IpcCommand::WallpapersToggle)));
+        assert!(matches!(parse_command("overview"), Some(IpcCommand::OverviewToggle)));
+        assert!(matches!(parse_command("spawn-overview"), Some(IpcCommand::OverviewToggle)));
+        assert!(matches!(parse_command("spawn-overview 3d"), Some(IpcCommand::Overview3dToggle)));
+        assert!(matches!(parse_command("overview toggle"), Some(IpcCommand::OverviewToggle)));
+        assert!(matches!(parse_command("overview open"), Some(IpcCommand::OverviewOpen)));
+        assert!(matches!(parse_command("overview close"), Some(IpcCommand::OverviewClose)));
+        assert!(matches!(parse_command("overview 3d"), Some(IpcCommand::Overview3dToggle)));
+        assert!(matches!(parse_command("overview 2d"), Some(IpcCommand::Overview2d)));
     }
 }

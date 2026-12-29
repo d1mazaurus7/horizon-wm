@@ -19,12 +19,14 @@ use tracing::{debug, info};
 
 use crate::{
     config::BindAction,
-    layout::{self, Mode},
+    launcher::LauncherConfirmAction,
+    layout::{self, FocusDirection, Mode},
     state::HorizonState,
 };
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
 const ZOOM_STEP: f64 = 1.1;
 
 /// Actions triggered by compositor keybindings.
@@ -37,9 +39,13 @@ enum KeyAction {
     LauncherMove(isize),
     LauncherBackspace,
     LauncherChar(char),
+    WallpapersClose,
+    WallpapersConfirm,
+    WallpapersMove(isize),
     ScreenshotConfirm,
     ScreenshotCancel,
     ScreenshotConsume,
+    OverviewClose,
 }
 
 /// Processes input events from the active backend (winit or libinput).
@@ -104,10 +110,11 @@ fn handle_keyboard<I: InputBackend>(state: &mut HorizonState, event: I::Keyboard
                 Mode::Canvas => &state.config.canvas.compiled_binds,
             };
             let action_allowed = |action: &BindAction| match action {
-                BindAction::PanCamera(_, _) | BindAction::Zoom(_) | BindAction::ZoomReset => {
-                    mode == Mode::Canvas
-                }
-                BindAction::FocusLeft | BindAction::FocusRight => mode == Mode::Tiling,
+                BindAction::PanCamera(_, _)
+                | BindAction::Zoom(_)
+                | BindAction::ZoomReset
+                | BindAction::FocusTop
+                | BindAction::FocusBottom => mode == Mode::Canvas,
                 _ => true,
             };
             let matching_bind = mode_binds
@@ -123,10 +130,30 @@ fn handle_keyboard<I: InputBackend>(state: &mut HorizonState, event: I::Keyboard
                     })
                 });
 
+            if state.overview.is_open && raw == keysyms::KEY_Escape {
+                return FilterResult::Intercept(KeyAction::OverviewClose);
+            }
+
             if let Some(bind) = matching_bind {
-                if matches!(bind.action, BindAction::SpawnLauncher) {
-                    return FilterResult::Intercept(KeyAction::Bind(BindAction::SpawnLauncher));
+                if matches!(bind.action, BindAction::SpawnLauncher | BindAction::Wallpapers) {
+                    return FilterResult::Intercept(KeyAction::Bind(bind.action.clone()));
                 }
+            }
+
+            if state.wallpapers.is_open {
+                return match raw {
+                    keysyms::KEY_Escape => FilterResult::Intercept(KeyAction::WallpapersClose),
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                        FilterResult::Intercept(KeyAction::WallpapersConfirm)
+                    }
+                    keysyms::KEY_Left | keysyms::KEY_Up => {
+                        FilterResult::Intercept(KeyAction::WallpapersMove(-1))
+                    }
+                    keysyms::KEY_Right | keysyms::KEY_Down | keysyms::KEY_Tab => {
+                        FilterResult::Intercept(KeyAction::WallpapersMove(1))
+                    }
+                    _ => FilterResult::Intercept(KeyAction::WallpapersMove(0)),
+                };
             }
 
             if state.launcher.is_open {
@@ -156,6 +183,10 @@ fn handle_keyboard<I: InputBackend>(state: &mut HorizonState, event: I::Keyboard
                 };
             }
 
+            if state.overview.is_open && raw == keysyms::KEY_Escape {
+                return FilterResult::Intercept(KeyAction::OverviewClose);
+            }
+
             if let Some(bind) = matching_bind {
                 FilterResult::Intercept(KeyAction::Bind(bind.action.clone()))
             } else {
@@ -172,6 +203,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut HorizonState, event: I::Keyboard
                 BindAction::SpawnSh(script) => state.spawn_sh(&script),
                 BindAction::SpawnTerminal => state.spawn_terminal(),
                 BindAction::SpawnLauncher => state.spawn_launcher(),
+                BindAction::Wallpapers => state.toggle_wallpapers(),
                 BindAction::CloseWindow => state.close_active_window(),
                 BindAction::ToggleFullscreen => state.toggle_fullscreen(),
                 BindAction::PanCamera(dx, dy) => {
@@ -181,8 +213,24 @@ fn handle_keyboard<I: InputBackend>(state: &mut HorizonState, event: I::Keyboard
                     state.camera_velocity.0 += (dx * 6.5) / state.zoom;
                     state.camera_velocity.1 += (dy * 6.5) / state.zoom;
                 }
-                BindAction::FocusLeft => state.focus_tiling_neighbor(-1),
-                BindAction::FocusRight => state.focus_tiling_neighbor(1),
+                BindAction::FocusLeft => match state.mode {
+                    Mode::Tiling => state.focus_tiling_neighbor(-1),
+                    Mode::Canvas => state.focus_canvas_direction(FocusDirection::Left),
+                },
+                BindAction::FocusRight => match state.mode {
+                    Mode::Tiling => state.focus_tiling_neighbor(1),
+                    Mode::Canvas => state.focus_canvas_direction(FocusDirection::Right),
+                },
+                BindAction::FocusTop => {
+                    if state.mode == Mode::Canvas {
+                        state.focus_canvas_direction(FocusDirection::Top);
+                    }
+                }
+                BindAction::FocusBottom => {
+                    if state.mode == Mode::Canvas {
+                        state.focus_canvas_direction(FocusDirection::Bottom);
+                    }
+                }
                 BindAction::Zoom(factor) => {
                     state.apply_zoom(factor, state.pointer_location);
                 }
@@ -202,24 +250,31 @@ fn handle_keyboard<I: InputBackend>(state: &mut HorizonState, event: I::Keyboard
                     if state.launcher.is_open {
                         state.launcher.close();
                     }
+                    state.wallpapers.close();
                     state.screenshot.open();
                 }
                 BindAction::ModeTiling => state.set_mode(Mode::Tiling),
                 BindAction::ModeCanvas => state.set_mode(Mode::Canvas),
                 BindAction::ModeToggle => state.toggle_mode(),
+                BindAction::OverviewToggle => {
+                    state.launcher.close();
+                    state.wallpapers.close();
+                    state.overview.toggle();
+                }
+                BindAction::Overview3dToggle => {
+                    state.launcher.close();
+                    state.wallpapers.close();
+                    state.overview.toggle_3d();
+                }
                 BindAction::Quit => state.running = false,
                 BindAction::None => {}
             },
+            KeyAction::OverviewClose => state.overview.close(),
             KeyAction::SwitchVt(vt) => state.pending_vt_switch = Some(vt),
             KeyAction::LauncherClose => state.launcher.close(),
             KeyAction::LauncherConfirm => {
-                if let Some((exec, terminal)) =
-                    state.launcher.selected_app().map(|a| (a.exec.clone(), a.terminal))
-                {
-                    state.launch_app(&exec, terminal);
-                } else {
-                    state.launcher.close();
-                }
+                let action = state.launcher.confirm_selected();
+                execute_launcher_confirm(state, action);
             }
             KeyAction::LauncherMove(delta) => {
                 if delta != 0 {
@@ -228,6 +283,13 @@ fn handle_keyboard<I: InputBackend>(state: &mut HorizonState, event: I::Keyboard
             }
             KeyAction::LauncherBackspace => state.launcher.pop_char(),
             KeyAction::LauncherChar(ch) => state.launcher.push_char(ch),
+            KeyAction::WallpapersClose => state.wallpapers.close(),
+            KeyAction::WallpapersConfirm => state.apply_selected_wallpaper(),
+            KeyAction::WallpapersMove(delta) => {
+                if delta != 0 {
+                    state.wallpapers.move_selection(delta);
+                }
+            }
             KeyAction::ScreenshotConfirm => {
                 let _ = state.screenshot.confirm_capture();
             }
@@ -249,7 +311,12 @@ fn handle_pointer_motion_rel<I: InputBackend>(
     let max_x = state.output_size.0.max(1) as f64;
     let max_y = state.output_size.1.max(1) as f64;
 
-    if !state.is_panning && state.dragging_window.is_none() && state.resizing_window.is_none() {
+    if !state.is_panning
+        && !state.overview.is_orbiting
+        && state.dragging_window.is_none()
+        && state.dragging_widget.is_none()
+        && state.resizing_window.is_none()
+    {
         if let Some(pointer) = state.seat.get_pointer() {
             if let Some(focused) = pointer.current_focus() {
                 let mut is_locked = false;
@@ -343,7 +410,12 @@ fn handle_pointer_motion_rel<I: InputBackend>(
 
     on_pointer_moved(state, (dx, dy), time_msec);
 
-    if !state.is_panning && state.dragging_window.is_none() && state.resizing_window.is_none() {
+    if !state.is_panning
+        && !state.overview.is_orbiting
+        && state.dragging_window.is_none()
+        && state.dragging_widget.is_none()
+        && state.resizing_window.is_none()
+    {
         if let Some(pointer) = state.seat.get_pointer() {
             if let Some(focused) = pointer.current_focus() {
                 let world_pos = layout::screen_to_world(
@@ -387,6 +459,29 @@ fn on_pointer_moved(state: &mut HorizonState, delta: (f64, f64), time: u32) {
         return;
     }
 
+    if state.overview.is_open {
+        if state.overview.is_orbiting {
+            state.overview.drag_orbit(delta.0, delta.1);
+        } else if let Some(mut drag) = state.overview.dragging_window {
+            let dist_sq = (state.pointer_location.0 - drag.press_pos.0).powi(2)
+                + (state.pointer_location.1 - drag.press_pos.1).powi(2);
+            if dist_sq > 36.0 {
+                drag.has_dragged = true;
+                state.overview.dragging_window = Some(drag);
+            }
+            if drag.has_dragged {
+                state.overview.drag_window_to_screen_pos(
+                    &mut state.windows,
+                    drag.win_idx,
+                    state.pointer_location,
+                    state.active_window_idx,
+                    state.output_size,
+                );
+            }
+        }
+        return;
+    }
+
     if state.is_panning && state.mode == Mode::Canvas {
         state.camera_target = None;
         let dx = -delta.0 / state.zoom;
@@ -394,6 +489,20 @@ fn on_pointer_moved(state: &mut HorizonState, delta: (f64, f64), time: u32) {
         state.camera_offset.0 += dx;
         state.camera_offset.1 += dy;
         state.record_pan_sample(dx, dy);
+        return;
+    }
+
+    if let Some((wid, start_pos, start_offset, (base_x, base_y, w, h))) =
+        state.dragging_widget.as_ref()
+    {
+        let dx = state.pointer_location.0 - start_pos.0;
+        let dy = state.pointer_location.1 - start_pos.1;
+        let max_x = (state.output_size.0.max(1) as f64 - w).max(0.0);
+        let max_y = (state.output_size.1.max(1) as f64 - h).max(0.0);
+        let clamped_x = (base_x + start_offset.0 + dx).clamp(0.0, max_x) - base_x;
+        let clamped_y = (base_y + start_offset.1 + dy).clamp(0.0, max_y) - base_y;
+        let wid = wid.clone();
+        state.set_widget_offset(&wid, (clamped_x, clamped_y));
         return;
     }
 
@@ -495,24 +604,98 @@ fn handle_pointer_button<I: InputBackend>(
         return;
     }
 
+    if state.overview.is_open {
+        if button == BTN_MIDDLE {
+            match button_state {
+                ButtonState::Pressed => state.overview.is_orbiting = true,
+                ButtonState::Released => state.overview.is_orbiting = false,
+            }
+            return;
+        }
+        if button == BTN_LEFT {
+            match button_state {
+                ButtonState::Pressed => {
+                    if let Some((idx, _)) = state.window_under_screen_pos(state.pointer_location) {
+                        state.overview.dragging_window = Some(crate::overview::OverviewDrag {
+                            win_idx: idx,
+                            press_pos: state.pointer_location,
+                            has_dragged: false,
+                        });
+                    } else if state.overview.focused_win.is_some()
+                        || (state.overview.zoom_target - 1.0).abs() > 0.05
+                    {
+                        state.overview.reset_view();
+                    } else {
+                        state.overview.close();
+                    }
+                }
+                ButtonState::Released => {
+                    if let Some(drag) = state.overview.dragging_window.take() {
+                        if !drag.has_dragged {
+                            let now = std::time::Instant::now();
+                            let is_double_click = state.overview.last_click.is_some_and(
+                                |(prev_t, prev_idx, prev_pos)| {
+                                    prev_idx == drag.win_idx
+                                        && now.duration_since(prev_t).as_millis() <= 380
+                                        && (state.pointer_location.0 - prev_pos.0).powi(2)
+                                            + (state.pointer_location.1 - prev_pos.1).powi(2)
+                                            <= 196.0
+                                },
+                            );
+                            if is_double_click {
+                                state.overview.last_click = None;
+                                state.overview.close();
+                                state.focus_camera_on_window(drag.win_idx);
+                            } else {
+                                state.focus_window_idx(Some(drag.win_idx));
+                                if let Some(focused_idx) = state.active_window_idx {
+                                    state.overview.last_click =
+                                        Some((now, focused_idx, state.pointer_location));
+                                    state.overview.zoom_to_window(
+                                        focused_idx,
+                                        &state.windows,
+                                        state.active_window_idx,
+                                        state.output_size,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     let super_pressed = state.config.super_key.is_pressed(&state.modifiers);
 
     if button == BTN_LEFT {
         match button_state {
-            ButtonState::Pressed if super_pressed && state.mode == Mode::Canvas => {
-                if state.modifiers.shift {
-                    if let Some((idx, local)) = state.window_under_screen_pos(state.pointer_location)
-                    {
+            ButtonState::Pressed if super_pressed && state.modifiers.shift => {
+                if let Some((idx, local)) = state.window_under_screen_pos(state.pointer_location) {
+                    if state.mode == Mode::Canvas {
                         let raised = state.raise_window(idx);
                         state.focus_window_idx(Some(raised));
                         state.dragging_window = Some((raised, local));
                     }
-                } else {
-                    state.camera_target = None;
-                    state.camera_velocity = (0.0, 0.0);
-                    state.pan_samples.clear();
-                    state.is_panning = true;
+                } else if let Some((wid, base_rect)) =
+                    state.widget_under_screen_pos(state.pointer_location)
+                {
+                    let start_offset = state.widget_offset(&wid);
+                    state.dragging_widget = Some((
+                        wid,
+                        state.pointer_location,
+                        start_offset,
+                        base_rect,
+                    ));
                 }
+                return;
+            }
+            ButtonState::Pressed if super_pressed && state.mode == Mode::Canvas => {
+                state.camera_target = None;
+                state.camera_velocity = (0.0, 0.0);
+                state.pan_samples.clear();
+                state.is_panning = true;
                 return;
             }
             ButtonState::Pressed if state.modifiers.shift && !super_pressed => {
@@ -534,6 +717,7 @@ fn handle_pointer_button<I: InputBackend>(
                     };
                     state.last_resize_size = start_size;
                     state.pending_resize_size = None;
+                    state.resize_in_flight = false;
                     state.resizing_window = Some((raised, world, start_size));
                     return;
                 }
@@ -544,13 +728,8 @@ fn handle_pointer_button<I: InputBackend>(
                         if let Some(wid) = hit.widget_id {
                             if let Some(idx_str) = wid.strip_prefix("app:") {
                                 if let Ok(vis_idx) = idx_str.parse::<usize>() {
-                                    if let Some((exec, terminal)) = state
-                                        .launcher
-                                        .visible_app(vis_idx)
-                                        .map(|a| (a.exec.clone(), a.terminal))
-                                    {
-                                        state.launch_app(&exec, terminal);
-                                    }
+                                    let action = state.launcher.confirm_visible(vis_idx);
+                                    execute_launcher_confirm(state, action);
                                 }
                             } else if wid == "back" {
                                 state.launcher.close();
@@ -562,11 +741,27 @@ fn handle_pointer_button<I: InputBackend>(
                                 }
                             }
                         }
+                    } else if hit.panel_id == "wallpaper-wheel" {
+                        if let Some(wid) = hit.widget_id {
+                            if let Some(off_str) = wid.strip_prefix("slot:") {
+                                if let Ok(off) = off_str.parse::<i32>() {
+                                    if off == 0 {
+                                        state.apply_selected_wallpaper();
+                                    } else {
+                                        state.wallpapers.select_offset(off);
+                                    }
+                                }
+                            }
+                        }
                     }
                     return;
                 }
                 if state.launcher.is_open {
                     state.launcher.close();
+                    return;
+                }
+                if state.wallpapers.is_open {
+                    state.wallpapers.close();
                     return;
                 }
                 if state
@@ -608,10 +803,24 @@ fn handle_pointer_button<I: InputBackend>(
                     if !is_or && state.active_window_idx != Some(idx) {
                         state.focus_window_idx(Some(idx));
                     }
+                } else if state.handle_recorder_widget_click(state.pointer_location) {
+                    return;
+                } else if let Some((wid, base_rect)) =
+                    state.widget_under_screen_pos(state.pointer_location)
+                {
+                    let start_offset = state.widget_offset(&wid);
+                    state.dragging_widget = Some((
+                        wid,
+                        state.pointer_location,
+                        start_offset,
+                        base_rect,
+                    ));
+                    return;
                 }
             }
             ButtonState::Released => {
                 state.pending_resize_size = None;
+                state.resize_in_flight = false;
                 if let Some((idx, start_world, start_size)) = state.resizing_window.take() {
                     let world = layout::screen_to_world(
                         state.pointer_location,
@@ -641,6 +850,9 @@ fn handle_pointer_button<I: InputBackend>(
                 }
                 if state.is_panning {
                     state.finish_panning();
+                    return;
+                }
+                if state.dragging_widget.take().is_some() {
                     return;
                 }
                 if let Some((idx, _)) = state.dragging_window.take() {
@@ -730,6 +942,43 @@ fn handle_pointer_axis<I: InputBackend>(
         return;
     }
 
+    if state.wallpapers.is_open {
+        let scroll = if v != 0.0 {
+            v
+        } else if h != 0.0 {
+            h
+        } else {
+            event
+                .amount_v120(Axis::Vertical)
+                .map(|d| d / 120.0)
+                .unwrap_or(0.0)
+        };
+        if scroll > 0.0 {
+            state.wallpapers.move_selection(1);
+        } else if scroll < 0.0 {
+            state.wallpapers.move_selection(-1);
+        }
+        return;
+    }
+
+    if state.overview.is_open {
+        let steps = if let Some(v120) = event.amount_v120(Axis::Vertical).filter(|&d| d != 0.0) {
+            -v120 / 120.0
+        } else if v != 0.0 {
+            if source == AxisSource::Wheel && v.abs() <= 3.0 {
+                -v
+            } else {
+                -v / 15.0
+            }
+        } else {
+            0.0
+        };
+        if steps != 0.0 {
+            state.overview.adjust_zoom(ZOOM_STEP.powf(steps));
+        }
+        return;
+    }
+
     if state.config.super_key.is_pressed(&state.modifiers) && state.mode == Mode::Canvas {
         let steps = if let Some(v120) = event.amount_v120(Axis::Vertical).filter(|&d| d != 0.0) {
             -v120 / 120.0
@@ -791,4 +1040,25 @@ fn handle_pointer_axis<I: InputBackend>(
 
     pointer.axis(state, frame);
     pointer.frame(state);
+}
+
+fn execute_launcher_confirm(state: &mut HorizonState, action: LauncherConfirmAction) {
+    match action {
+        LauncherConfirmAction::None => {}
+        LauncherConfirmAction::Close => state.launcher.close(),
+        LauncherConfirmAction::LaunchApp { exec, terminal } => {
+            state.launch_app(&exec, terminal);
+        }
+        LauncherConfirmAction::RunShellCommand(cmd) => {
+            state.launch_app(&cmd, false);
+        }
+        LauncherConfirmAction::OpenUrl(url) => {
+            state.spawn_program("xdg-open", &[url]);
+            state.launcher.close();
+        }
+        LauncherConfirmAction::CopyText(text) => {
+            state.spawn_program("wl-copy", &[text]);
+            state.launcher.close();
+        }
+    }
 }
